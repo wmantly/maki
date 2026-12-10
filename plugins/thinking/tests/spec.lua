@@ -9,7 +9,10 @@ local MODEL_ID = "claude-opus-5"
 local WIDE = 52
 local NARROW = 30
 local MEDIUM = "medium"
+local ADAPTIVE = "adaptive"
+local HIGH = "high"
 local RAW_BUDGET = "8192"
+local TOKENS_LABEL = " tokens"
 local REJECTED = "Usage: /thinking [off|adaptive|minimal|low|medium|high|xhigh|max|<budget>]"
 local UNSUPPORTED = "Thinking requires a model that supports it"
 local CUSTOM_ROW_NAME = "custom…"
@@ -35,11 +38,29 @@ local CLAMPED_LADDER = {
   { name = "low", tokens = 1024 },
   { name = "max", tokens = 1024 },
 }
+local NATIVE_LADDER = {
+  { name = "off" },
+  { name = "adaptive" },
+  { name = "low" },
+  { name = "medium" },
+  { name = "xhigh" },
+}
+local TOGGLE_LADDER = { { name = "off" }, { name = "adaptive" } }
 
-local function model_with(thinking, options)
+-- What a model without an adaptive mode offers: the host's ladder minus that
+-- row.
+local FIXED_LADDER = {}
+for _, option in ipairs(LADDER) do
+  if option.name ~= ADAPTIVE then
+    FIXED_LADDER[#FIXED_LADDER + 1] = option
+  end
+end
+
+local function model_with(thinking, options, shown)
   return {
     id = MODEL_ID,
     thinking = thinking,
+    thinking_shown = shown or thinking,
     thinking_options = options or LADDER,
   }
 end
@@ -97,6 +118,86 @@ case("the_picker_opens_on_the_row_the_session_runs", function()
   eq(press(picker_on(MEDIUM), { "<CR>" }), MEDIUM)
 end)
 
+-- The session still holds `adaptive`, but the row is gone, so the level it is
+-- sent as takes the cursor instead of the custom row.
+case("a_hidden_adaptive_opens_on_the_level_it_is_sent_as", function()
+  local state = Picker.new(model_with(ADAPTIVE, FIXED_LADDER, HIGH))
+  eq(state.rows[state.cursor].option.name, HIGH)
+end)
+
+-- Enter straight away keeps `adaptive`, so a session never stores the level
+-- without the user picking it. Once the cursor has moved, every row is a
+-- choice, the opened one included.
+case("confirming_the_opened_row_keeps_a_hidden_adaptive", function()
+  local function hidden()
+    return Picker.new(model_with(ADAPTIVE, FIXED_LADDER, HIGH))
+  end
+  eq(press(hidden(), { "<CR>" }), ADAPTIVE)
+  eq(press(hidden(), { "<Up>", "<CR>" }), MEDIUM)
+  eq(press(hidden(), { "<Up>", "<Down>", "<CR>" }), HIGH)
+  local clicked = hidden()
+  Picker.click(clicked, clicked.cursor)
+  eq(Picker.value(clicked), ADAPTIVE, "a click on the opened row is not a move")
+end)
+
+case("native_levels_skip_unsupported_choices_and_do_not_claim_token_budgets", function()
+  local state = picker_on(MEDIUM, NATIVE_LADDER)
+  eq(press(state, { "<Down>", "<CR>" }), "xhigh")
+  eq(press(state, { "<Up>", "<Up>", "<CR>" }), "low")
+  local lines = Picker.render(state, WIDE)
+  local names = {}
+  for i, row in ipairs(state.rows) do
+    if row.option then
+      names[#names + 1] = row.option.name
+      eq(line_text(lines[i]):find(TOKENS_LABEL, 1, true), nil)
+    end
+  end
+  eq(table.concat(names, ","), "off,adaptive,low,medium,xhigh")
+  eq(#level_lines(state, lines), 0)
+end)
+
+case("toggle_only_models_offer_modes_without_token_counts", function()
+  local state = picker_on(ADAPTIVE, TOGGLE_LADDER)
+  eq(state.rows[state.cursor].option.name, ADAPTIVE)
+  eq(press(state, { "<Up>", "<CR>" }), "off")
+  eq(press(state, { "<Down>", "<CR>" }), ADAPTIVE)
+  local lines = Picker.render(state, WIDE)
+  for i, row in ipairs(state.rows) do
+    if row.option then
+      eq(line_text(lines[i]):find(TOKENS_LABEL, 1, true), nil)
+    end
+  end
+  eq(press(state, { "8", "1", "9", "2", "<CR>" }), RAW_BUDGET)
+end)
+
+case("snapped_effort_opens_the_effective_row_without_rewriting_intent", function()
+  local state = Picker.new(model_with(HIGH, NATIVE_LADDER, MEDIUM))
+  eq(state.rows[state.cursor].option.name, MEDIUM)
+  eq(press(state, { "<CR>" }), HIGH)
+  eq(state.custom, "")
+  eq(press(state, { "<Up>", "<Down>", "<CR>" }), MEDIUM)
+end)
+
+case("toggle_row_keeps_the_delegation_ceiling_until_the_user_changes_it", function()
+  local state = Picker.new(model_with(HIGH, TOGGLE_LADDER, ADAPTIVE))
+  eq(state.rows[state.cursor].option.name, ADAPTIVE)
+  eq(press(state, { "<CR>" }), HIGH)
+  eq(state.custom, "")
+  eq(press(state, { "<Up>", "<Down>", "<CR>" }), ADAPTIVE)
+end)
+
+case("native_budget_opens_a_named_row_without_a_fake_token_count", function()
+  local state = Picker.new(model_with(RAW_BUDGET, NATIVE_LADDER, "xhigh"))
+  eq(state.rows[state.cursor].option.name, "xhigh")
+  eq(state.custom, "")
+  eq(press(state, { "<CR>" }), RAW_BUDGET)
+  local lines = Picker.render(state, WIDE)
+  for _, line in ipairs(lines) do
+    eq(line_text(line):find(TOKENS_LABEL, 1, true), nil)
+  end
+  eq(press(state, { "<Up>", "<Down>", "<CR>" }), "xhigh")
+end)
+
 -- The one fallback: a value no row names is a raw token budget.
 case("a_raw_budget_opens_the_custom_row_pre_filled", function()
   local state = picker_on(RAW_BUDGET)
@@ -108,6 +209,8 @@ end)
 case("keys_pick_a_value_or_dismiss_the_picker", function()
   eq(press(picker_on(MEDIUM), { "<Down>", "<Down>", "<CR>" }), "xhigh")
   eq(press(picker_on(MEDIUM), { "<Up>", "<CR>" }), "low")
+  eq(press(picker_on(MEDIUM), { "j", "j", "<CR>" }), "xhigh")
+  eq(press(picker_on(MEDIUM), { "k", "<CR>" }), "low")
   eq(press(picker_on(MEDIUM), { "<Esc>" }), "cancel")
   eq(press(picker_on(MEDIUM), { "8", "1", "9", "2", "<CR>" }), "8192")
   eq(press(picker_on(MEDIUM), { "4", "0", "9", "6", "<BS>", "<CR>" }), "409")
@@ -125,6 +228,15 @@ case("the_cursor_walks_over_blank_rows_and_stops_at_the_ends", function()
   -- The last step falls off the end of the list and stays on the custom row,
   -- which reports what is typed there: nothing yet.
   eq(table.concat(walked, ","), "adaptive,minimal,low,medium,high,xhigh,max,,")
+end)
+
+-- Both ends of the list are blank spacers, so a page settles on the nearest
+-- row that can be picked.
+case("page_keys_jump_past_the_spacers_to_the_first_and_last_rows", function()
+  local state = picker_on(MEDIUM)
+  Picker.handle_key(state, "<PageDown>")
+  eq(state.cursor, state.custom_row)
+  eq(press(state, { "<PageUp>", "<CR>" }), "off")
 end)
 
 case("a_click_selects_a_row_and_ignores_the_rest", function()
@@ -177,6 +289,28 @@ end)
 
 -- Proof that the ladder lives in Rust: a level this plugin has never heard of
 -- is navigable and drawn like any other.
+-- A level the model does not take stays pickable, since it is a ceiling a
+-- subagent on another model may reach, but it reads as the row it sends.
+case("a_level_the_model_does_not_take_names_the_row_it_sends", function()
+  local options = {
+    { name = "off", sends = "off" },
+    { name = "medium", tokens = 13107, sends = MEDIUM },
+    { name = "high", tokens = 19660, sends = MEDIUM },
+  }
+  local state = picker_on(MEDIUM, options)
+  local lines = Picker.render(state, WIDE)
+  local high
+  for i, row in ipairs(state.rows) do
+    if row.option and row.option.name == HIGH then
+      high = lines[i]
+    end
+  end
+  eq(high[2][2], "dim")
+  eq(line_text(high):match("sends medium") ~= nil, true, line_text(high))
+  eq(line_text(high):find(TOKENS_LABEL, 1, true), nil, "an alias claims no budget of its own")
+  eq(press(picker_on(MEDIUM, options), { "<Down>", "<CR>" }), HIGH)
+end)
+
 case("an_option_the_plugin_never_heard_of_renders_as_a_normal_row", function()
   local extended = {}
   for i, option in ipairs(LADDER) do
@@ -195,6 +329,51 @@ end)
 case("the_custom_row_is_named_for_what_it_does", function()
   local state = picker_on(MEDIUM)
   th.has(line_text(Picker.render(state, WIDE)[state.custom_row]), CUSTOM_ROW_NAME)
+end)
+
+local LESS = -1
+local MORE = 1
+
+local function step_from(shown, delta, options, thinking)
+  return Picker.step(model_with(thinking or shown, options, shown), delta)
+end
+
+case("a_step_moves_one_level_and_stops_at_the_ends", function()
+  eq(step_from(MEDIUM, MORE), HIGH)
+  eq(step_from(MEDIUM, LESS), "low")
+  eq(step_from("max", MORE), nil)
+  eq(step_from("minimal", LESS), nil, "off is left to the picker")
+end)
+
+case("a_step_never_enters_or_leaves_a_mode", function()
+  eq(step_from("off", MORE), nil)
+  eq(step_from(ADAPTIVE, LESS), nil)
+  eq(step_from(ADAPTIVE, MORE, TOGGLE_LADDER), nil)
+  eq(step_from(RAW_BUDGET, MORE), nil, "a raw budget is on no row")
+end)
+
+-- On a model without an adaptive mode the session still holds `adaptive`, but
+-- the request goes out as the level the picker would open on.
+case("a_step_starts_from_the_level_actually_sent", function()
+  eq(step_from(HIGH, LESS, FIXED_LADDER, ADAPTIVE), MEDIUM)
+  eq(step_from(MEDIUM, MORE, NATIVE_LADDER), "xhigh", "a level the model lacks is not offered")
+end)
+
+case("a_step_skips_rows_that_send_the_same_level", function()
+  local options = {
+    { name = "off", sends = "off" },
+    { name = "minimal", sends = "low" },
+    { name = "low", sends = "low" },
+    { name = "medium", sends = MEDIUM },
+    { name = "high", sends = "xhigh" },
+    { name = "xhigh", sends = "xhigh" },
+    { name = "max", sends = "xhigh" },
+  }
+  eq(step_from(MEDIUM, LESS, options), "low")
+  eq(step_from("low", LESS, options), nil)
+  eq(step_from(MEDIUM, MORE, options), HIGH)
+  eq(step_from("xhigh", MORE, options), nil)
+  eq(step_from("xhigh", LESS, options), MEDIUM)
 end)
 
 -- The stubbed half: the window against a scripted event list. Each case is one
@@ -228,14 +407,14 @@ local function run(events, opts)
 
   maki.model = {
     get = function()
-      return model_with(opts.thinking or MEDIUM, opts.options)
+      return model_with(opts.thinking or MEDIUM, opts.options, opts.shown)
     end,
     set = function(args)
       sets[#sets + 1] = args.thinking
       if opts.reject then
         return nil, REJECTED
       end
-      return { thinking = args.thinking }
+      return { thinking = args.thinking, thinking_shown = opts.shown or args.thinking }
     end,
   }
   maki.ui = {
@@ -260,7 +439,13 @@ local function run(events, opts)
     end,
   }
 
-  local ok, err = pcall(opts.direct and Window.set or Window.open, opts.direct)
+  local entry = Window.open
+  if opts.step then
+    entry = Window.step
+  elseif opts.direct then
+    entry = Window.set
+  end
+  local ok, err = pcall(entry, opts.step or opts.direct)
   maki.model, maki.ui = saved.model, saved.ui
   return {
     sets = table.concat(sets, ","),
@@ -313,10 +498,35 @@ case("the_direct_form_skips_the_picker", function()
   eq(result.closed, false, "nothing was opened")
 end)
 
+case("the_flash_names_the_level_a_hidden_adaptive_is_sent_as", function()
+  local result = run({}, { direct = ADAPTIVE, shown = HIGH })
+  eq(result.sets, ADAPTIVE)
+  eq(result.flashes, "Thinking: " .. HIGH)
+end)
+
 case("a_model_without_thinking_gets_the_flash_instead_of_a_picker", function()
   local result = run({}, { options = {} })
   eq(result.flashes, UNSUPPORTED)
   eq(result.sets, "")
+end)
+
+case("a_step_key_sends_the_next_level_without_a_picker", function()
+  local result = run({}, { step = MORE })
+  eq(result.sets, HIGH)
+  eq(result.flashes, "Thinking: " .. HIGH)
+  eq(result.closed, false)
+end)
+
+case("a_step_at_the_end_sends_nothing_and_says_where_it_is", function()
+  local result = run({}, { step = MORE, thinking = "max" })
+  eq(result.sets, "")
+  eq(result.flashes, "Thinking: max")
+end)
+
+case("a_step_on_a_model_without_thinking_gets_the_flash", function()
+  local result = run({}, { step = LESS, options = {} })
+  eq(result.sets, "")
+  eq(result.flashes, UNSUPPORTED)
 end)
 
 th.report()

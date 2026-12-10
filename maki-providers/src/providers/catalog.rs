@@ -9,39 +9,49 @@
 //! [`ProviderData`].
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use flume::Sender;
-use isahc::config::{Configurable, VersionNegotiation};
-use isahc::{AsyncReadResponseExt, HttpClient, Request};
+use maki_config::ThinkingDisplay;
 use maki_config::providers::ProvidersConfig;
+use reqwest::Client;
+use reqwest::header::HeaderMap;
 use serde_json::Value;
+use tokio::sync::OnceCell;
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
 use maki_storage::StateDir;
 use maki_storage::auth::load_provider_credentials;
 use maki_storage::id::SessionRef;
 
+use crate::headers::HeaderError;
 use crate::model::{Model, ModelInfo, ModelPricing};
 use crate::provider::{BoxFuture, Provider};
-use crate::providers::anthropic::shared;
+use crate::providers::anthropic::{self, shared};
+use crate::providers::codec::SessionCarrier;
 use crate::providers::openai_compat::{
-    DEFAULT_MAX_TOKENS_FIELD, OpenAiCompatConfig, OpenAiCompatProvider,
+    DEFAULT_MAX_TOKENS_FIELD, MODELS_PATH, OpenAiCompatConfig, OpenAiCompatProvider,
 };
-use crate::providers::{ResolvedAuth, Timeouts, http_client, opencode, plugin, user_agent};
+use crate::providers::{
+    ResolvedAuth, Timeouts, http_client, ok_sse, opencode, plugin, status_and_text,
+};
 use crate::spec::ProviderRegistry;
-use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse, dialect};
+use crate::{
+    AgentError, EffortDialect, Message, ProviderEvent, ProviderUsage, RequestOptions,
+    StreamResponse, ThinkingConfig, dialect,
+};
 
 const MESSAGES_PATH: &str = "/messages";
-const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// Priced per subscription, so every model in it reads as free. The `zai` entry
-/// carries the pay as you go rates for the same models.
-const BLOCKED_PROVIDER_IN_CATALOG: &[&str] = &["zai-coding-plan"];
+/// models.dev ids for a subscription route to a provider we ship, keyed to its
+/// slug. The plan prepaid every model, so its zero rates are never read, and it
+/// is never served on its own. Its limits and modalities still describe a model
+/// the route serves first (glm-5.4 launched on the coding plan alone), until
+/// the provider's own entry lists it.
+const PLAN_CATALOG_IDS: &[(&str, &str)] = &[("zai-coding-plan", "zai")];
 
 /// models.dev ids for providers we ship a client for under another name, so
 /// their metadata lands under the slug a model spec is written with.
@@ -52,8 +62,14 @@ const BUILTIN_CATALOG_IDS: &[(&str, &str)] =
 /// must not drop them from the catalog.
 pub(crate) const CATALOG_BACKED_BUILTINS: &[&str] = opencode::SLUGS;
 
+/// How the chat completions wire spells effort.
+const CHAT_DIALECT: EffortDialect<'static> = dialect::PREFER_HIGH;
+
 /// Provider modules own their entry here; the catalog only reads it.
-const QUIRKS: &[(&[&str], ProviderQuirks)] = &[(opencode::SLUGS, opencode::QUIRKS)];
+const QUIRKS: &[(&[&str], ProviderQuirks)] = &[
+    (&[opencode::ZEN_SLUG], opencode::ZEN_QUIRKS),
+    (&[opencode::GO_SLUG], opencode::GO_QUIRKS),
+];
 
 const CATALOG_URL: &str = "https://models.dev/api.json";
 const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
@@ -75,10 +91,26 @@ pub enum EndpointType {
 }
 
 /// Behaviour a provider needs beyond what models.dev publishes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ProviderQuirks {
     pub free_tier: Option<FreeTier>,
-    pub session_header: Option<&'static str>,
+    /// Headers only: the catalog transport builds bodies no quirk reaches.
+    pub session_id: SessionCarrier,
+    /// Quota endpoint a [`CatalogProvider::fetch_usage`] reads, with the
+    /// parser that understands the wire it answers.
+    pub usage: Option<UsageEndpoint>,
+    /// Whether `/models` answers what the account can use, which then prunes
+    /// the catalog's global list. The catalog still supplies the metadata.
+    pub lists_models: bool,
+}
+
+/// One provider's quota endpoint. `parse` sits beside `url` so the generic
+/// fetch never has to know a wire shape that belongs to the provider module.
+/// No `PartialEq`: comparing fn pointers is not meaningful equality.
+#[derive(Debug, Clone, Copy)]
+pub struct UsageEndpoint {
+    pub url: &'static str,
+    pub parse: fn(&str) -> Result<ProviderUsage, AgentError>,
 }
 
 /// A no-key tier that unlocks only zero-priced models, and only after the
@@ -105,7 +137,7 @@ fn quirks_for(slug: &str) -> ProviderQuirks {
     QUIRKS
         .iter()
         .find(|(slugs, _)| slugs.contains(&slug))
-        .map(|(_, quirks)| *quirks)
+        .map(|(_, quirks)| quirks.clone())
         .unwrap_or_default()
 }
 
@@ -190,11 +222,11 @@ impl ProviderData {
         &self,
         mut auth: ResolvedAuth,
         session_id: Option<&SessionRef>,
-    ) -> ResolvedAuth {
-        if let (Some(header), Some(sid)) = (self.quirks.session_header, session_id) {
-            auth.set_header(header, sid.to_string());
+    ) -> Result<ResolvedAuth, HeaderError> {
+        if let Some(session) = session_id {
+            self.quirks.session_id.apply_headers(session, &mut auth)?;
         }
-        auth
+        Ok(auth)
     }
 
     fn auth_headers(&self, api_key: &str) -> Vec<(String, String)> {
@@ -222,11 +254,14 @@ impl ProviderData {
         }
     }
 
-    pub fn resolve_auth(&self, state_dir: &StateDir) -> Result<Option<ResolvedAuth>, AgentError> {
-        Ok(match self.build_auth(state_dir)? {
-            Authentication::KeyBased(auth) | Authentication::FreeKey(auth, _) => Some(auth),
-            Authentication::NoAuth => None,
-        })
+    /// Whether [`CatalogProvider::new`] would build, asked without building
+    /// it and its clients. A free tier counts opted in or not: the opt-in
+    /// only picks [`CatalogAuth::FreeOnly`] over [`CatalogAuth::Gated`].
+    pub(crate) fn catalog_available(&self, state_dir: &StateDir) -> bool {
+        matches!(
+            self.build_auth(state_dir),
+            Ok(Authentication::KeyBased(_) | Authentication::FreeKey(..))
+        )
     }
 
     pub(crate) fn catalog_auth(
@@ -257,27 +292,56 @@ impl ProviderData {
         let Ok(auth) = self.build_auth(state_dir) else {
             return Vec::new();
         };
+        let unlocks = Unlocks::from_authentication(&auth);
         let mut models: Vec<ModelInfo> = self
             .models
             .iter()
-            .filter_map(|(model_id, meta)| {
-                let is_free = is_free_model(meta);
-                if is_free && !enable_free_models {
-                    return None;
-                }
-                let allow_model = match &auth {
-                    Authentication::KeyBased(_) => true,
-                    Authentication::FreeKey(..) => is_free,
-                    Authentication::NoAuth => false,
-                };
-                if !allow_model {
-                    return None;
-                }
-                Some(meta.model_info(model_id))
-            })
+            .filter(|(_, meta)| self.lists_model(meta, unlocks, enable_free_models))
+            .map(|(model_id, meta)| meta.model_info(model_id))
             .collect();
         models.sort_by(|a, b| a.id.cmp(&b.id));
         models
+    }
+
+    /// The one listing rule both wires read: a provider with a free tier treats
+    /// zero-priced rows as opt-in, a freemium catalog shows them either way,
+    /// and the public key unlocks only the free ones.
+    fn lists_model(&self, meta: &CatalogMeta, unlocks: Unlocks, enable_free_models: bool) -> bool {
+        let free = is_free_model(meta);
+        let shows_free = self.quirks.free_tier.is_none() || enable_free_models;
+        (shows_free || !free)
+            && match unlocks {
+                Unlocks::All => true,
+                Unlocks::FreeOnly => free,
+                Unlocks::Nothing => false,
+            }
+    }
+}
+
+/// What a resolved credential lets a listing show, so both wires spell the auth
+/// rule once.
+#[derive(Clone, Copy)]
+enum Unlocks {
+    All,
+    FreeOnly,
+    Nothing,
+}
+
+impl Unlocks {
+    fn from_authentication(auth: &Authentication) -> Self {
+        match auth {
+            Authentication::KeyBased(_) => Self::All,
+            Authentication::FreeKey(..) => Self::FreeOnly,
+            Authentication::NoAuth => Self::Nothing,
+        }
+    }
+
+    fn from_catalog_auth(auth: &CatalogAuth) -> Self {
+        match auth {
+            CatalogAuth::Keyed(_) => Self::All,
+            CatalogAuth::FreeOnly(_) => Self::FreeOnly,
+            CatalogAuth::Gated(_) => Self::Nothing,
+        }
     }
 }
 
@@ -337,6 +401,9 @@ pub(crate) struct CatalogData {
     /// still the only source that keeps up with what they release, so a model
     /// missing from our static tables can read its rates and limits here.
     builtin_models: HashMap<String, HashMap<String, CatalogMeta>>,
+    /// [`PLAN_CATALOG_IDS`] rows under their provider's slug, rates dropped.
+    /// Read only for a model the provider's own entry misses.
+    plan_models: HashMap<String, HashMap<String, CatalogMeta>>,
     pub(crate) state_dir: StateDir,
 }
 
@@ -345,6 +412,7 @@ impl CatalogData {
         Self {
             providers: HashMap::new(),
             builtin_models: HashMap::new(),
+            plan_models: HashMap::new(),
             state_dir,
         }
     }
@@ -352,8 +420,25 @@ impl CatalogData {
     fn from_index(index: schema::CatalogIndex, state_dir: &StateDir) -> Self {
         let mut providers = HashMap::new();
         let mut builtin_models = HashMap::new();
+        let mut plan_models = HashMap::new();
 
         for (provider_id, provider) in index {
+            if let Some(slug) = plan_slug(&provider_id) {
+                let models = parse_models(&provider.models)
+                    .into_iter()
+                    .map(|(id, meta)| {
+                        (
+                            id,
+                            CatalogMeta {
+                                pricing: None,
+                                ..meta
+                            },
+                        )
+                    })
+                    .collect();
+                plan_models.insert(slug.to_string(), models);
+                continue;
+            }
             let slug = builtin_slug(&provider_id);
             // maki brings its own client for these, so the catalog only lends
             // metadata, like the limits that keep requests inside the context.
@@ -393,6 +478,7 @@ impl CatalogData {
         Self {
             providers,
             builtin_models,
+            plan_models,
             state_dir: state_dir.clone(),
         }
     }
@@ -406,6 +492,7 @@ impl CatalogData {
             .get(slug)
             .and_then(|data| data.models.get(model_id))
             .or_else(|| self.builtin_models.get(slug)?.get(model_id))
+            .or_else(|| self.plan_models.get(slug)?.get(model_id))
     }
 
     pub(crate) fn lookup(
@@ -427,12 +514,11 @@ impl CatalogData {
 
     /// A plugin owns its slug, so a catalog entry of the same name would be a
     /// second provider under it.
-    fn all_providers(&self) -> Vec<ProviderData> {
-        let mut providers: Vec<ProviderData> = self
+    pub(crate) fn all_providers(&self) -> Vec<&ProviderData> {
+        let mut providers: Vec<&ProviderData> = self
             .providers
             .values()
             .filter(|p| !plugin::is_registered(&p.slug))
-            .cloned()
             .collect();
         providers.sort_by_key(|p| p.display_name.to_lowercase());
         providers
@@ -449,79 +535,76 @@ static CATALOG_PROVIDER_CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     base_url: Cow::Borrowed(""),
     max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
     include_stream_usage: true,
+    usage_cost: false,
     provider_name: Cow::Borrowed("catalog"),
 };
 
-static SHARED_CATALOG: OnceLock<Mutex<CatalogData>> = OnceLock::new();
+static SHARED_CATALOG: OnceCell<CatalogData> = OnceCell::const_new();
 
-pub(crate) fn init_shared_catalog_if_needed() -> &'static Mutex<CatalogData> {
-    SHARED_CATALOG.get_or_init(|| Mutex::new(init_catalog_blocking()))
+/// The catalog, loaded from the on-disk cache and fetched once if the cache
+/// is cold or stale. Concurrent first callers share the one fetch.
+pub(crate) async fn shared_catalog() -> &'static CatalogData {
+    SHARED_CATALOG.get_or_init(init_catalog).await
 }
 
-/// Loads the models.dev catalog from the on-disk cache, fetching once if the
-/// cache is cold or stale. Blocks, so only call it from startup paths; every
-/// other lookup must stay on the `*_if_available` variants.
-pub fn warm_catalog() {
-    init_shared_catalog_if_needed();
+/// Loads the models.dev catalog, fetching once if the cache is cold or stale.
+/// Waits for the fetch, so only startup paths call it; every other lookup
+/// stays on the `*_if_available` variants.
+pub async fn warm_catalog() {
+    shared_catalog().await;
 }
 
 /// Force-refetches the models.dev catalog; failures keep the stale catalog and cache.
-/// Blocks, so only call it from startup paths, never from inside the executor.
-pub fn refresh_catalog() -> Result<(), AgentError> {
+/// Waits for the fetch, so only `maki models --refresh` calls it. Returns false
+/// when plugin load already warmed (or is warming) this process's catalog,
+/// which then keeps that copy while the next run reads the new cache.
+pub async fn refresh_catalog() -> Result<bool, AgentError> {
     let state_dir = StateDir::resolve()
         .map_err(|e| config_error(format!("failed to resolve state dir: {e}")))?;
-    let data = fetch_catalog_blocking(&state_dir)?;
-    match SHARED_CATALOG.get() {
-        Some(catalog) => *catalog.lock().unwrap() = data,
-        // Set instead of `get_or_init` so a cold catalog takes the fetch we just
-        // did rather than kicking off `init_catalog_blocking` and fetching twice.
-        None => drop(SHARED_CATALOG.set(Mutex::new(data))),
-    }
-    Ok(())
+    let data = fetch_catalog(&state_dir).await?;
+    Ok(SHARED_CATALOG.set(data).is_ok())
 }
 
 /// Returns the list of all providers in alphabetical order.
-pub fn catalog_providers() -> Vec<ProviderData> {
-    let guard = init_shared_catalog_if_needed().lock().unwrap();
-    guard.all_providers()
+pub async fn catalog_providers() -> Vec<&'static ProviderData> {
+    shared_catalog().await.all_providers()
 }
 
 /// Returns the list of catalog providers only if the catalog has already been downloaded.
 /// Does NOT trigger downloading.
-pub fn catalog_providers_if_available() -> Option<Vec<ProviderData>> {
-    let catalog = SHARED_CATALOG.get()?;
-    let guard = catalog.lock().ok()?;
-    Some(guard.all_providers())
+pub fn catalog_providers_if_available() -> Option<Vec<&'static ProviderData>> {
+    SHARED_CATALOG.get().map(CatalogData::all_providers)
 }
 
 /// Returns the ProviderData for a specific catalog provider, if found.
-pub fn catalog_provider(provider_id: &str) -> Option<ProviderData> {
-    let guard = init_shared_catalog_if_needed().lock().ok()?;
-    guard.providers.get(provider_id).cloned()
+pub async fn catalog_provider(provider_id: &str) -> Option<&'static ProviderData> {
+    shared_catalog().await.provider(provider_id)
 }
 
 /// Non-blocking variant of [`catalog_provider`]: returns the `ProviderData` only
 /// if the catalog has already been downloaded. Never triggers a fetch.
-pub fn catalog_provider_if_available(provider_id: &str) -> Option<ProviderData> {
-    with_provider_if_available(provider_id, ProviderData::clone)
+pub fn catalog_provider_if_available(provider_id: &str) -> Option<&'static ProviderData> {
+    SHARED_CATALOG.get()?.provider(provider_id)
 }
 
-/// Borrows under the lock instead of cloning: the picker calls this once per
-/// row through `Model::is_free`, and a `ProviderData` carries its whole models map.
-fn with_provider_if_available<T>(slug: &str, f: impl FnOnce(&ProviderData) -> T) -> Option<T> {
-    let guard = SHARED_CATALOG.get()?.lock().ok()?;
-    guard.providers.get(slug).map(f)
+/// What a catalog provider's wire sends for `choice`. The messages wire
+/// spells thinking its own way, and a cold catalog leaves it as it is.
+pub(crate) fn sends_if_available(slug: &str, choice: ThinkingConfig) -> ThinkingConfig {
+    catalog_provider_if_available(slug)
+        .map(|data| match data.api_format {
+            EndpointType::ChatCompletions => CHAT_DIALECT.sends(choice),
+            EndpointType::Messages => choice,
+        })
+        .unwrap_or(choice)
 }
 
 /// The env var each catalog provider reads its key from, if one is set. A cold
 /// catalog gives nothing, because a fetch here would stall every spawn.
 pub(crate) fn key_vars_if_available() -> Vec<String> {
-    let Some(Ok(guard)) = SHARED_CATALOG.get().map(|catalog| catalog.lock()) else {
-        return Vec::new();
-    };
-    guard
-        .providers
-        .values()
+    SHARED_CATALOG
+        .get()
+        .into_iter()
+        .flat_map(|catalog| catalog.providers.values())
         .filter_map(ProviderData::env_key_set)
         .map(str::to_owned)
         .collect()
@@ -537,7 +620,7 @@ pub fn available_if_warm(slug: &str) -> bool {
     let Ok(state_dir) = StateDir::resolve() else {
         return false;
     };
-    matches!(data.resolve_auth(&state_dir), Ok(Some(_)))
+    data.catalog_available(&state_dir)
 }
 
 /// Whether maki serves `slug` from models.dev, which makes any key saved for
@@ -545,7 +628,7 @@ pub fn available_if_warm(slug: &str) -> bool {
 /// and never fetches: a catalog maki never cached is one it never offered a
 /// login for.
 pub(crate) fn serves_slug(slug: &str) -> bool {
-    if let Some(Ok(catalog)) = SHARED_CATALOG.get().map(Mutex::lock) {
+    if let Some(catalog) = SHARED_CATALOG.get() {
         return catalog.providers.contains_key(slug);
     }
     let Some(text) = catalog_cache_path().and_then(|path| fs::read_to_string(path).ok()) else {
@@ -562,14 +645,9 @@ fn catalog_cache_path() -> Option<PathBuf> {
     Some(dir.join(CATALOG_CACHE_FILE))
 }
 
-async fn load_cached_catalog_async() -> Option<schema::CatalogIndex> {
+async fn load_cached_catalog() -> Option<schema::CatalogIndex> {
     let path = catalog_cache_path()?;
-    let meta = smol::unblock({
-        let path = path.clone();
-        move || fs::metadata(&path)
-    })
-    .await
-    .ok()?;
+    let meta = tokio::fs::metadata(&path).await.ok()?;
 
     let modified = meta.modified().ok()?;
     let age = SystemTime::now().duration_since(modified).ok()?;
@@ -578,22 +656,19 @@ async fn load_cached_catalog_async() -> Option<schema::CatalogIndex> {
         return None;
     }
 
-    let text = smol::unblock(move || fs::read_to_string(&path))
-        .await
-        .ok()?;
+    let text = tokio::fs::read_to_string(&path).await.ok()?;
     let index: schema::CatalogIndex = serde_json::from_str(&text).ok()?;
     debug!("loaded catalog from cache");
     Some(index)
 }
 
-async fn save_cached_catalog_async(index: &schema::CatalogIndex) {
+async fn save_cached_catalog(index: &schema::CatalogIndex) {
     let path = match catalog_cache_path() {
         Some(p) => p,
         None => return,
     };
     if let Some(dir) = path.parent() {
-        let dir = dir.to_path_buf();
-        let _ = smol::unblock(move || fs::create_dir_all(&dir)).await;
+        let _ = tokio::fs::create_dir_all(dir).await;
     }
     let text = match serde_json::to_string_pretty(index) {
         Ok(t) => t,
@@ -602,43 +677,27 @@ async fn save_cached_catalog_async(index: &schema::CatalogIndex) {
             return;
         }
     };
-    smol::unblock(move || {
-        if let Err(e) = fs::write(&path, &text) {
-            warn!(error = %e, path = %path.display(), "failed to write catalog cache");
-        } else {
-            debug!(path = %path.display(), "cached catalog");
-        }
-    })
-    .await;
+    if let Err(e) = tokio::fs::write(&path, &text).await {
+        warn!(error = %e, path = %path.display(), "failed to write catalog cache");
+    } else {
+        debug!(path = %path.display(), "cached catalog");
+    }
 }
 
-async fn fetch_remote_catalog_async(
-    client: &HttpClient,
-) -> Result<schema::CatalogIndex, AgentError> {
-    let request = Request::builder()
-        .uri(CATALOG_URL)
-        .header("user-agent", user_agent())
-        .body(())?;
+async fn fetch_remote_catalog_async(client: &Client) -> Result<schema::CatalogIndex, AgentError> {
+    let request = client.get(CATALOG_URL).build()?;
 
-    let mut resp = client.send_async(request).await.map_err(|e| {
+    let (status, text) = status_and_text(client, request).await.map_err(|e| {
         warn!(error = %e, CATALOG_URL, "failed to fetch catalog");
         config_error(format!("failed to fetch catalog from {CATALOG_URL}: {e}"))
     })?;
 
-    let status = resp.status().as_u16();
     if status != 200 {
-        // Drain the body so isahc can reuse the connection
-        let _ = resp.text().await;
         return Err(AgentError::api(
             status,
             format!("catalog fetch returned HTTP {status}"),
         ));
     }
-
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| config_error(format!("failed to read catalog response body: {e}")))?;
 
     serde_json::from_str(&text)
         .map_err(|e| config_error(format!("failed to parse catalog JSON: {e}")))
@@ -649,6 +708,13 @@ fn determine_catalog_format(npm: &str) -> EndpointType {
         "@ai-sdk/anthropic" => EndpointType::Messages,
         _ => EndpointType::ChatCompletions,
     }
+}
+
+fn plan_slug(catalog_id: &str) -> Option<&'static str> {
+    PLAN_CATALOG_IDS
+        .iter()
+        .find(|(id, _)| *id == catalog_id)
+        .map(|(_, slug)| *slug)
 }
 
 fn builtin_slug(catalog_id: &str) -> &str {
@@ -666,8 +732,8 @@ fn is_servable(provider_id: &str, npm: &str, has_api: bool) -> bool {
         debug!(provider = %provider_id, npm, "skipping provider: unsupported npm package");
         return false;
     }
-    if BLOCKED_PROVIDER_IN_CATALOG.contains(&provider_id) {
-        debug!(provider = %provider_id, "skipping provider: blocked");
+    if plan_slug(provider_id).is_some() {
+        debug!(provider = %provider_id, "skipping provider: prepaid plan route");
         return false;
     }
     if !has_api {
@@ -718,24 +784,14 @@ fn parse_model(model: &schema::CatalogModel) -> CatalogMeta {
     }
 }
 
-fn catalog_client() -> HttpClient {
-    isahc::HttpClient::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .low_speed_timeout(1, Duration::from_secs(30))
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .expect("failed to build catalog HTTP client")
-}
-
-fn fetch_catalog_blocking(state_dir: &StateDir) -> Result<CatalogData, AgentError> {
-    let index = smol::block_on(fetch_remote_catalog_async(&catalog_client()))?;
-    smol::block_on(save_cached_catalog_async(&index));
+async fn fetch_catalog(state_dir: &StateDir) -> Result<CatalogData, AgentError> {
+    let index = fetch_remote_catalog_async(&http_client(Timeouts::default())).await?;
+    save_cached_catalog(&index).await;
     Ok(CatalogData::from_index(index, state_dir))
 }
 
 // Try cache first, then fetch from remote.
-fn init_catalog_blocking() -> CatalogData {
+async fn init_catalog() -> CatalogData {
     let state_dir = match StateDir::resolve() {
         Ok(s) => s,
         Err(e) => {
@@ -744,11 +800,11 @@ fn init_catalog_blocking() -> CatalogData {
         }
     };
 
-    if let Some(index) = smol::block_on(load_cached_catalog_async()) {
+    if let Some(index) = load_cached_catalog().await {
         return CatalogData::from_index(index, &state_dir);
     }
 
-    match fetch_catalog_blocking(&state_dir) {
+    match fetch_catalog(&state_dir).await {
         Ok(data) => data,
         Err(e) => {
             warn!(error = %e, "catalog fetch failed, using empty catalog");
@@ -761,17 +817,27 @@ fn init_catalog_blocking() -> CatalogData {
 /// lands once.
 pub(crate) struct CatalogTransport {
     chat_compat: OpenAiCompatProvider,
-    client: HttpClient,
-    stream_timeout: Duration,
 }
 
 impl CatalogTransport {
     pub(crate) fn new(timeouts: Timeouts) -> Self {
         Self {
             chat_compat: OpenAiCompatProvider::new(&CATALOG_PROVIDER_CONFIG, timeouts),
-            client: http_client(timeouts),
-            stream_timeout: timeouts.stream,
         }
+    }
+
+    /// The ids the provider says it serves. Only the ids: the catalog stays the
+    /// source of pricing, limits and capabilities.
+    async fn list_model_ids(&self, auth: &ResolvedAuth) -> Result<Vec<String>, AgentError> {
+        let models = self
+            .chat_compat
+            .fetch_and_parse_models(auth, MODELS_PATH, |row| {
+                row["id"]
+                    .as_str()
+                    .map(|id| ModelInfo::id_only(id.to_owned()))
+            })
+            .await?;
+        Ok(models.into_iter().map(|model| model.id).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -782,7 +848,7 @@ impl CatalogTransport {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        event_tx: &Sender<ProviderEvent>,
+        event_tx: &UnboundedSender<ProviderEvent>,
         auth: &ResolvedAuth,
         opts: &RequestOptions,
     ) -> Result<StreamResponse, AgentError> {
@@ -797,9 +863,9 @@ impl CatalogTransport {
                     auth.top_p,
                 );
                 opts.thinking
-                    .apply_reasoning_effort(&mut body, &dialect::PREFER_HIGH, model);
+                    .apply_reasoning_effort(&mut body, &CHAT_DIALECT, model);
                 self.chat_compat
-                    .do_stream(model, &[], &body, event_tx, auth)
+                    .do_stream(model, &HeaderMap::new(), &body, event_tx, auth)
                     .await
             }
             EndpointType::Messages => {
@@ -814,32 +880,28 @@ impl CatalogTransport {
                     &system_blocks,
                     tools,
                     opts.thinking,
+                    ThinkingDisplay::Summarized,
                     auth.top_p,
                 );
                 body["model"] = serde_json::json!(model.id);
                 body["stream"] = serde_json::json!(true);
-                let request = auth
-                    .configure_request(
-                        Request::builder()
-                            .method("POST")
-                            .uri(format!(
-                                "{}{}",
-                                auth.base_url.as_deref().unwrap_or(""),
-                                MESSAGES_PATH
-                            ))
-                            .header("user-agent", user_agent())
-                            .header("content-type", "application/json")
-                            .header("anthropic-version", ANTHROPIC_VERSION),
-                    )
-                    .body(serde_json::to_vec(&body)?)?;
+                let client = self.chat_compat.client();
+                let request = auth.finish(
+                    client
+                        .post(format!(
+                            "{}{}",
+                            auth.base_url.as_deref().unwrap_or(""),
+                            MESSAGES_PATH
+                        ))
+                        .header("content-type", "application/json")
+                        .header("anthropic-version", anthropic::API_VERSION)
+                        .body(serde_json::to_vec(&body)?),
+                )?;
                 debug!(model = %model.id, "sending Anthropic-format request via catalog");
-                let response = self.client.send_async(request).await?;
-                if response.status().as_u16() == 200 {
-                    crate::providers::anthropic::parse_sse(response, event_tx, self.stream_timeout)
-                        .await
-                } else {
-                    Err(AgentError::from_response(response).await)
-                }
+                ok_sse(client, request, self.chat_compat.stream_timeout(), |body| {
+                    anthropic::parse_sse(body, event_tx, ThinkingDisplay::Summarized)
+                })
+                .await
             }
         }
     }
@@ -849,16 +911,19 @@ impl CatalogTransport {
 /// `ProviderData` (from `maki_providers::catalog_provider(slug)`) plus the
 /// auth that the models.dev catalog would have used for that sub-provider.
 pub struct CatalogProvider {
-    data: ProviderData,
+    data: &'static ProviderData,
     auth: CatalogAuth,
+    /// Read once so a listing and the auth it resolved against agree.
+    free_models_enabled: bool,
     transport: CatalogTransport,
 }
 
-/// Which models the resolved auth unlocks: a real key unlocks all, the
-/// no-key `enable_free_models` opt-in unlocks free models only, and `Gated`
-/// unlocks nothing. `Gated` holds no credentials at all, so it can never send
-/// the public token by accident: discovery lists nothing, and only an actual
-/// attempt to stream tells the user to log in or opt in.
+/// Which models the resolved auth unlocks: a real key unlocks every row the
+/// free-model policy allows, the no-key `enable_free_models` opt-in unlocks
+/// free models only, and `Gated` unlocks nothing. `Gated` holds no credentials
+/// at all, so it can never send the public token by accident: discovery lists
+/// nothing, and only an actual attempt to stream tells the user to log in or
+/// opt in.
 pub(crate) enum CatalogAuth {
     Keyed(ResolvedAuth),
     FreeOnly(ResolvedAuth),
@@ -879,16 +944,45 @@ impl CatalogAuth {
 
 impl CatalogProvider {
     pub fn new(
-        data: ProviderData,
+        data: &'static ProviderData,
         state_dir: &StateDir,
         timeouts: Timeouts,
-        allow_free_fallback: bool,
+        free_models_enabled: bool,
     ) -> Result<Self, AgentError> {
         Ok(Self {
-            auth: data.catalog_auth(state_dir, allow_free_fallback)?,
+            auth: data.catalog_auth(state_dir, free_models_enabled)?,
+            free_models_enabled,
             data,
             transport: CatalogTransport::new(timeouts),
         })
+    }
+
+    /// The ids the provider says it serves, or `None` when the catalog's own
+    /// list stands: the provider has no `/models` of its own, or the probe
+    /// failed or answered nothing, and a stale catalog beats an empty picker.
+    async fn served_ids(&self) -> Option<HashSet<String>> {
+        let (CatalogAuth::Keyed(auth) | CatalogAuth::FreeOnly(auth)) = &self.auth else {
+            return None;
+        };
+        let provider = &self.data.slug;
+        match self.transport.list_model_ids(auth).await {
+            Ok(ids) if !ids.is_empty() => Some(ids.into_iter().collect()),
+            Ok(_) => {
+                warn!(
+                    provider,
+                    "model listing answered nothing, using the catalog's"
+                );
+                None
+            }
+            Err(e) => {
+                warn!(
+                    provider,
+                    error = %e,
+                    "model listing failed, using the catalog's"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -899,13 +993,13 @@ impl Provider for CatalogProvider {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let auth = self.auth.unlocked(&self.data.slug)?.clone();
-            let auth = self.data.request_auth(auth, session_id);
+            let auth = self.data.request_auth(auth, session_id)?;
             let meta = self
                 .data
                 .models
@@ -942,29 +1036,47 @@ impl Provider for CatalogProvider {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async move {
+            let served = match self.data.quirks.lists_models {
+                true => self.served_ids().await,
+                false => None,
+            };
+            let unlocks = Unlocks::from_catalog_auth(&self.auth);
             Ok(self
                 .data
                 .models
                 .iter()
-                .filter(|(_, meta)| match &self.auth {
-                    CatalogAuth::Keyed(_) => true,
-                    CatalogAuth::FreeOnly(_) => is_free_model(meta),
-                    CatalogAuth::Gated(_) => false,
+                .filter(|(model_id, _)| served.as_ref().is_none_or(|ids| ids.contains(*model_id)))
+                .filter(|(_, meta)| {
+                    self.data
+                        .lists_model(meta, unlocks, self.free_models_enabled)
                 })
                 .map(|(model_id, meta)| meta.model_info(model_id))
                 .collect())
+        })
+    }
+
+    fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
+        Box::pin(async move {
+            let Some(endpoint) = self.data.quirks.usage else {
+                return Ok(None);
+            };
+            if matches!(self.auth, CatalogAuth::FreeOnly(_)) {
+                return Ok(None);
+            }
+            let auth = self.auth.unlocked(&self.data.slug)?;
+            let body = self
+                .transport
+                .chat_compat
+                .get_text(auth, endpoint.url)
+                .await?;
+            (endpoint.parse)(&body).map(Some)
         })
     }
 }
 
 #[cfg(test)]
 pub(crate) fn seed_catalog_for_tests(index: schema::CatalogIndex, state_dir: StateDir) {
-    let data = CatalogData::from_index(index, &state_dir);
-    if let Some(lock) = SHARED_CATALOG.get() {
-        *lock.lock().unwrap() = data;
-    } else {
-        let _ = SHARED_CATALOG.set(Mutex::new(data));
-    }
+    let _ = SHARED_CATALOG.set(CatalogData::from_index(index, &state_dir));
 }
 
 #[cfg(test)]
@@ -979,18 +1091,20 @@ pub(crate) fn warm_empty_catalog_for_tests(state_dir: StateDir) {
 struct LazyCatalogProvider {
     slug: String,
     timeouts: Timeouts,
-    inner: OnceLock<Result<CatalogProvider, String>>,
+    inner: OnceCell<Result<CatalogProvider, String>>,
 }
 
 impl LazyCatalogProvider {
     async fn resolve(&self) -> Result<&CatalogProvider, AgentError> {
-        if self.inner.get().is_none() {
-            let slug = self.slug.clone();
-            let timeouts = self.timeouts;
-            let created = smol::unblock(move || create_resolved(&slug, timeouts)).await;
-            let _ = self.inner.set(created.map_err(|e| e.to_string()));
-        }
-        match self.inner.get().expect("set above") {
+        let created = self
+            .inner
+            .get_or_init(|| async {
+                create_resolved(&self.slug, self.timeouts)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+        match created {
             Ok(provider) => Ok(provider),
             Err(message) => Err(AgentError::Config {
                 message: message.clone(),
@@ -998,7 +1112,6 @@ impl LazyCatalogProvider {
         }
     }
 }
-
 impl Provider for LazyCatalogProvider {
     fn stream_message<'a>(
         &'a self,
@@ -1006,7 +1119,7 @@ impl Provider for LazyCatalogProvider {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
@@ -1021,12 +1134,18 @@ impl Provider for LazyCatalogProvider {
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async move { self.resolve().await?.list_models().await })
     }
+
+    fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
+        Box::pin(async move { self.resolve().await?.fetch_usage().await })
+    }
 }
 
-fn create_resolved(slug: &str, timeouts: Timeouts) -> Result<CatalogProvider, AgentError> {
-    let data = catalog_provider(slug).ok_or_else(|| AgentError::Config {
-        message: format!("unknown provider '{slug}'"),
-    })?;
+async fn create_resolved(slug: &str, timeouts: Timeouts) -> Result<CatalogProvider, AgentError> {
+    let data = catalog_provider(slug)
+        .await
+        .ok_or_else(|| AgentError::Config {
+            message: format!("unknown provider '{slug}'"),
+        })?;
     let state_dir = StateDir::resolve().map_err(|e| AgentError::Config {
         message: format!("failed to resolve state dir: {e}"),
     })?;
@@ -1039,8 +1158,8 @@ fn create_resolved(slug: &str, timeouts: Timeouts) -> Result<CatalogProvider, Ag
 /// returns a [`LazyCatalogProvider`] instead of blocking on the fetch;
 /// membership is then checked on first use.
 pub fn try_create(slug: &str, timeouts: Timeouts) -> Option<Result<Box<dyn Provider>, AgentError>> {
-    if SHARED_CATALOG.get().is_some() {
-        let data = catalog_provider_if_available(slug)?;
+    if let Some(catalog) = SHARED_CATALOG.get() {
+        let data = catalog.provider(slug)?;
         let state_dir = StateDir::resolve().ok()?;
         let allow_free_fallback = data.free_models_enabled();
         return Some(
@@ -1051,7 +1170,7 @@ pub fn try_create(slug: &str, timeouts: Timeouts) -> Option<Result<Box<dyn Provi
     Some(Ok(Box::new(LazyCatalogProvider {
         slug: slug.to_string(),
         timeouts,
-        inner: OnceLock::new(),
+        inner: OnceCell::new(),
     })))
 }
 
@@ -1060,36 +1179,39 @@ pub fn try_create(slug: &str, timeouts: Timeouts) -> Option<Result<Box<dyn Provi
 /// (e.g. `Model::from_spec`) must tolerate `None` and fall through, since
 /// the catalog may still be warming in the background.
 pub(crate) fn model_meta_if_available(slug: &str, model_id: &str) -> Option<CatalogMeta> {
-    let guard = SHARED_CATALOG.get()?.lock().ok()?;
-    guard.model_meta(slug, model_id).cloned()
+    SHARED_CATALOG.get()?.model_meta(slug, model_id).cloned()
 }
 
 /// True when the model belongs to a provider with a [`FreeTier`] and is free
 /// by the same [`is_free_model`] definition gating `enable_free_models` (zero
 /// input and output price). Never triggers a fetch.
 pub(crate) fn free_model_if_available(slug: &str, model_id: &str) -> bool {
-    with_provider_if_available(slug, |data| {
+    catalog_provider_if_available(slug).is_some_and(|data| {
         data.quirks.free_tier.is_some() && data.models.get(model_id).is_some_and(is_free_model)
     })
-    .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use tokio::sync::OnceCell;
 
     use super::schema::{CatalogCost, CatalogIndex, CatalogLimits, CatalogModel, CatalogProvider};
     use std::sync::Arc;
 
     use super::{
-        Authentication, CatalogData, CatalogMeta, EndpointType, ProviderData, ProviderQuirks,
-        SessionRef, StateDir, available_if_warm, determine_catalog_format, parse_model, quirks_for,
+        Authentication, CatalogData, CatalogMeta, CatalogTransport, EndpointType, ProviderData,
+        ProviderQuirks, SessionRef, StateDir, available_if_warm, determine_catalog_format,
+        parse_model, quirks_for,
     };
-    use crate::model::{Model, ModelEntry, ModelInfo, ModelPricing};
+    use crate::model::{FactSources, Model, ModelEntry, ModelInfo, ModelPricing};
     use crate::provider::Provider;
     use crate::providers::{ResolvedAuth, Timeouts, opencode};
     use crate::spec::ProviderRegistry;
-    use crate::{AgentError, ModelFamily, ModelTier, RequestOptions};
+    use crate::test_support::{Canned, serve};
+    use crate::{AgentError, Effort, ModelFamily, ModelTier, RequestOptions};
     use test_case::test_case;
 
     const SESSION_HEADER: &str = "x-opencode-session";
@@ -1115,17 +1237,29 @@ mod tests {
     /// Nothing like any real rate, so whichever source a model read is obvious.
     const STALE_CATALOG_PRICE: f64 = 99.0;
     const ZAI_PLAN_ID: &str = "zai-coding-plan";
+    const ZAI_SLUG: &str = "zai";
     const PAID_INPUT_PRICE: f64 = 1.0;
     const PAID_CONTEXT: u32 = 128_000;
     const PAID_OUTPUT: u32 = 64_000;
     /// Stands in for `OPENCODE_API_KEY`, which a dev running the tests may
     /// well have set, and then the free fallback would never kick in.
     const UNSET_KEY_ENV: &str = "MAKI_TEST_UNSET_KEY";
+    const CHAT_NPM: &str = "@ai-sdk/openai-compatible";
+    const MESSAGES_NPM: &str = "@ai-sdk/anthropic";
+    const CATALOG_API_URL: &str = "https://catalog.example/v1";
+    const LISTED_MODEL: &str = "listed";
+    const REJECTED: &[Canned] = &[Canned::json(401, r#"{"error":{"message":"no"}}"#)];
+    const SERVED_PATH: &str = "/v1/models";
+    const SERVED_BODY: &str =
+        r#"{"object":"list","data":[{"id":"paid-model"},{"id":"free-model"}]}"#;
+    const SERVED_SCRIPT: &[Canned] = &[Canned::json(200, SERVED_BODY)];
+    const FAILING_SCRIPT: &[Canned] = &[Canned::json(500, "{}")];
+    const EMPTY_SCRIPT: &[Canned] = &[Canned::json(200, r#"{"object":"list","data":[]}"#)];
 
     #[test]
     fn new_rejects_no_auth() {
         let (_tmp, state_dir) = temp_state_dir();
-        let data = ProviderData {
+        let data = Box::leak(Box::new(ProviderData {
             slug: "test".into(),
             display_name: "Test".into(),
             env_keys: vec![],
@@ -1134,7 +1268,7 @@ mod tests {
             api_format: EndpointType::ChatCompletions,
             models: HashMap::new(),
             quirks: ProviderQuirks::default(),
-        };
+        }));
         let result = super::CatalogProvider::new(data, &state_dir, Timeouts::default(), true);
         assert!(matches!(result, Err(AgentError::Config { .. })));
     }
@@ -1150,16 +1284,16 @@ mod tests {
             ..opencode_go_provider_data("UNUSED")
         };
         let session = SessionRef::generate();
-        let auth = data.request_auth(
-            ResolvedAuth::for_test(None, Vec::new()),
-            with_session.then_some(&session),
+        let auth = data
+            .request_auth(
+                ResolvedAuth::for_test(None, Vec::new()),
+                with_session.then_some(&session),
+            )
+            .unwrap();
+        assert_eq!(
+            auth.header(SESSION_HEADER),
+            expected.then(|| session.as_str())
         );
-        let header = auth
-            .headers
-            .iter()
-            .find(|(key, _)| key == SESSION_HEADER)
-            .map(|(_, value)| value.as_str());
-        assert_eq!(header, expected.then(|| session.to_string()).as_deref());
     }
 
     /// Limits are published so nothing under test reads a default; only the
@@ -1180,7 +1314,7 @@ mod tests {
 
     fn opencode_go_provider_data(env_key: &str) -> ProviderData {
         ProviderData {
-            quirks: opencode::QUIRKS,
+            quirks: opencode::GO_QUIRKS,
             slug: "opencode-go".into(),
             display_name: "Opencode Go".into(),
             env_keys: vec![env_key.into()],
@@ -1194,13 +1328,78 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gated_free_fallback_hides_models_and_refuses_streaming() {
+    fn leaked_go_provider_data(env_key: &str) -> &'static ProviderData {
+        Box::leak(Box::new(opencode_go_provider_data(env_key)))
+    }
+
+    async fn listed_ids(provider: &super::CatalogProvider) -> Vec<String> {
+        let mut ids: Vec<String> = provider
+            .list_models()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The catalog path without a `/models` probe, so the test cannot reach
+    /// the real endpoint.
+    fn catalog_only(data: &'static ProviderData) -> &'static ProviderData {
+        let mut data = data.clone();
+        data.quirks.lists_models = false;
+        Box::leak(Box::new(data))
+    }
+
+    /// A Go provider with one catalog row the endpoint does not serve.
+    fn served_go_provider_data(env_key: &str, base_url: String) -> &'static ProviderData {
+        let mut data = opencode_go_provider_data(env_key);
+        data.base_url = Some(base_url);
+        data.models
+            .insert("retired-model".into(), priced(PAID_INPUT_PRICE));
+        Box::leak(Box::new(data))
+    }
+
+    /// The free tier authenticates with the public key, which the quota
+    /// endpoint answers with a 401. There is no quota to show, so it is
+    /// `Ok(None)`, while a missing key stays an error.
+    #[tokio::test]
+    async fn free_only_auth_has_no_usage() {
         let (_tmp, state_dir) = temp_state_dir();
-        let data = opencode_go_provider_data("MAKI_TEST_OPENCODE_GO_UNSET_KEY_52814");
+        let data = leaked_go_provider_data("MAKI_TEST_OPENCODE_GO_UNSET_KEY_30518");
+        let provider =
+            super::CatalogProvider::new(data, &state_dir, Timeouts::default(), true).unwrap();
+        assert!(matches!(provider.auth, super::CatalogAuth::FreeOnly(_)));
+        assert!(provider.fetch_usage().await.unwrap().is_none());
+    }
+
+    /// The wrapper receives `/usage` calls before the catalog has warmed, and
+    /// the trait default would answer `Ok(None)` for a provider that does have
+    /// an endpoint. Gated auth fails inside `fetch_usage`, so the error, not
+    /// `Ok(None)`, is the proof the call was forwarded.
+    #[tokio::test]
+    async fn lazy_provider_forwards_fetch_usage_to_resolution() {
+        let (_tmp, state_dir) = temp_state_dir();
+        let data = leaked_go_provider_data("MAKI_TEST_OPENCODE_GO_UNSET_KEY_87016");
+        let resolved =
+            super::CatalogProvider::new(data, &state_dir, Timeouts::default(), false).unwrap();
+        let lazy = super::LazyCatalogProvider {
+            slug: "opencode-go".into(),
+            timeouts: Timeouts::default(),
+            inner: OnceCell::from(Ok(resolved)),
+        };
+        let error = lazy.fetch_usage().await.unwrap_err();
+        assert!(error.to_string().contains("no API key"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn gated_free_fallback_hides_models_and_refuses_streaming() {
+        let (_tmp, state_dir) = temp_state_dir();
+        let data = leaked_go_provider_data("MAKI_TEST_OPENCODE_GO_UNSET_KEY_52814");
         let provider =
             super::CatalogProvider::new(data, &state_dir, Timeouts::default(), false).unwrap();
-        assert!(smol::block_on(provider.list_models()).unwrap().is_empty());
+        assert!(provider.list_models().await.unwrap().is_empty());
 
         let model = Model {
             id: "free-model".into(),
@@ -1216,48 +1415,141 @@ mod tests {
             discovered_free: false,
             max_output_tokens: None,
             turn_output_tokens: None,
+            sources: FactSources::default(),
             context_window: 0,
             thinking_fields: None,
         };
-        let (tx, _rx) = flume::unbounded();
-        let result = smol::block_on(provider.stream_message(
-            &model,
-            &[],
-            "",
-            &serde_json::json!([]),
-            &tx,
-            RequestOptions::default(),
-            None,
-        ));
+        let (tx, _rx) = unbounded_channel();
+        let result = provider
+            .stream_message(
+                &model,
+                &[],
+                "",
+                &serde_json::json!([]),
+                &tx,
+                RequestOptions::default(),
+                None,
+            )
+            .await;
         assert!(matches!(
             result,
             Err(AgentError::Config { message }) if message.contains(OPT_IN_HINT)
         ));
     }
 
-    #[test]
-    fn catalog_provider_list_models_free_fallback_hides_paid_models() {
+    #[test_case(EndpointType::ChatCompletions, "/v1/chat/completions" ; "chat_completions")]
+    #[test_case(EndpointType::Messages, "/v1/messages" ; "messages")]
+    #[tokio::test]
+    async fn transport_sends_each_wire_to_its_path(api_format: EndpointType, expected: &str) {
         let (_tmp, state_dir) = temp_state_dir();
-        let data = opencode_go_provider_data("MAKI_TEST_OPENCODE_GO_UNSET_KEY_91472");
+        super::warm_empty_catalog_for_tests(state_dir);
+        let (base_url, requests) = serve(REJECTED);
+        let auth = ResolvedAuth::new(opencode::GO_SLUG, Vec::new())
+            .unwrap()
+            .with_base_url(Some(base_url));
+        let model = Model::from_spec(&format!("{}/{LISTED_MODEL}", opencode::GO_SLUG)).unwrap();
+        let (tx, _rx) = unbounded_channel();
+        let _ = CatalogTransport::new(Timeouts::default())
+            .stream(
+                api_format,
+                &model,
+                &[],
+                "",
+                &serde_json::json!([]),
+                &tx,
+                &auth,
+                &RequestOptions::default(),
+            )
+            .await;
+
+        assert_eq!(requests.lock().unwrap()[0].path, expected);
+    }
+
+    #[tokio::test]
+    async fn catalog_provider_list_models_free_fallback_hides_paid_models() {
+        let (_tmp, state_dir) = temp_state_dir();
+        let data = catalog_only(leaked_go_provider_data(
+            "MAKI_TEST_OPENCODE_GO_UNSET_KEY_91472",
+        ));
         let provider =
             super::CatalogProvider::new(data, &state_dir, Timeouts::default(), true).unwrap();
-        let models = smol::block_on(provider.list_models()).unwrap();
+        let models = provider.list_models().await.unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["free-model"]);
     }
 
-    #[test]
-    fn catalog_provider_list_models_with_key_shows_all() {
+    #[tokio::test]
+    async fn catalog_provider_hides_free_models_without_opt_in() {
         let (_tmp, state_dir) = temp_state_dir();
         unsafe { std::env::set_var("MAKI_TEST_OPENCODE_GO_KEY_41827", "real-key") };
-        let data = opencode_go_provider_data("MAKI_TEST_OPENCODE_GO_KEY_41827");
+        let data = catalog_only(leaked_go_provider_data("MAKI_TEST_OPENCODE_GO_KEY_41827"));
         let provider =
             super::CatalogProvider::new(data, &state_dir, Timeouts::default(), false).unwrap();
-        let models = smol::block_on(provider.list_models()).unwrap();
-        let mut ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, ["free-model", "paid-model"]);
+        assert_eq!(listed_ids(&provider).await, ["paid-model"]);
+
+        let provider =
+            super::CatalogProvider::new(data, &state_dir, Timeouts::default(), true).unwrap();
+        assert_eq!(listed_ids(&provider).await, ["free-model", "paid-model"]);
         unsafe { std::env::remove_var("MAKI_TEST_OPENCODE_GO_KEY_41827") };
+    }
+
+    /// A freemium catalog (openrouter) has no free tier to opt in to, so its
+    /// zero-priced rows always show.
+    #[tokio::test]
+    async fn catalog_provider_keeps_free_models_without_a_free_tier() {
+        let (_tmp, state_dir) = temp_state_dir();
+        unsafe { std::env::set_var("MAKI_TEST_FREEMIUM_KEY_20163", "real-key") };
+        let data = Box::leak(Box::new(ProviderData {
+            slug: "freemium".into(),
+            quirks: ProviderQuirks::default(),
+            ..opencode_go_provider_data("MAKI_TEST_FREEMIUM_KEY_20163")
+        }));
+        let provider =
+            super::CatalogProvider::new(data, &state_dir, Timeouts::default(), false).unwrap();
+        assert_eq!(listed_ids(&provider).await, ["free-model", "paid-model"]);
+        unsafe { std::env::remove_var("MAKI_TEST_FREEMIUM_KEY_20163") };
+    }
+
+    /// The endpoint decides which catalog rows exist: models.dev keeps listing
+    /// models the gateway has retired.
+    #[tokio::test]
+    async fn listing_drops_catalog_models_the_endpoint_does_not_serve() {
+        let (base_url, requests) = serve(SERVED_SCRIPT);
+        let (_tmp, state_dir) = temp_state_dir();
+        unsafe { std::env::set_var("MAKI_TEST_OPENCODE_GO_LIST_36281", "real-key") };
+        let data = served_go_provider_data("MAKI_TEST_OPENCODE_GO_LIST_36281", base_url);
+        let provider =
+            super::CatalogProvider::new(data, &state_dir, Timeouts::default(), false).unwrap();
+        assert_eq!(listed_ids(&provider).await, ["paid-model"]);
+        assert_eq!(requests.lock().unwrap()[0].path, SERVED_PATH);
+        unsafe { std::env::remove_var("MAKI_TEST_OPENCODE_GO_LIST_36281") };
+    }
+
+    /// A failed probe falls back to the catalog rather than emptying the picker.
+    #[tokio::test]
+    async fn listing_keeps_the_catalog_when_the_endpoint_fails() {
+        let (base_url, _requests) = serve(FAILING_SCRIPT);
+        let (_tmp, state_dir) = temp_state_dir();
+        unsafe { std::env::set_var("MAKI_TEST_OPENCODE_GO_FAIL_58104", "real-key") };
+        let data = served_go_provider_data("MAKI_TEST_OPENCODE_GO_FAIL_58104", base_url);
+        let provider =
+            super::CatalogProvider::new(data, &state_dir, Timeouts::default(), false).unwrap();
+        assert_eq!(listed_ids(&provider).await, ["paid-model", "retired-model"]);
+        unsafe { std::env::remove_var("MAKI_TEST_OPENCODE_GO_FAIL_58104") };
+    }
+
+    /// A 200 with no models is a broken probe, not an account with nothing:
+    /// pruning the catalog on it would empty the picker.
+    #[tokio::test]
+    async fn listing_keeps_the_catalog_when_the_endpoint_answers_nothing() {
+        let (base_url, _requests) = serve(EMPTY_SCRIPT);
+        let (_tmp, state_dir) = temp_state_dir();
+        unsafe { std::env::set_var("MAKI_TEST_OPENCODE_GO_EMPTY_70152", "real-key") };
+        let data = served_go_provider_data("MAKI_TEST_OPENCODE_GO_EMPTY_70152", base_url);
+        let provider =
+            super::CatalogProvider::new(data, &state_dir, Timeouts::default(), false).unwrap();
+        assert_eq!(listed_ids(&provider).await, ["paid-model", "retired-model"]);
+        unsafe { std::env::remove_var("MAKI_TEST_OPENCODE_GO_EMPTY_70152") };
     }
 
     fn temp_state_dir() -> (tempfile::TempDir, StateDir) {
@@ -1469,8 +1761,8 @@ mod tests {
         let auth = provider_data.build_auth(&state_dir).unwrap();
         match auth {
             Authentication::FreeKey(resolved, _) => {
-                assert_eq!(resolved.headers[0].0, "authorization");
-                assert_eq!(resolved.headers[0].1, "Bearer public");
+                assert_eq!(resolved.header_list()[0].0, "authorization");
+                assert_eq!(resolved.header_list()[0].1, "Bearer public");
             }
             _ => panic!("expected FreeKey"),
         }
@@ -1499,8 +1791,8 @@ mod tests {
         let auth = provider_data.build_auth(&state_dir).unwrap();
         match auth {
             Authentication::KeyBased(resolved) => {
-                assert_eq!(resolved.headers[0].0, "authorization");
-                assert_eq!(resolved.headers[0].1, "Bearer sk-real-key");
+                assert_eq!(resolved.header_list()[0].0, "authorization");
+                assert_eq!(resolved.header_list()[0].1, "Bearer sk-real-key");
             }
             _ => panic!("expected KeyBased"),
         }
@@ -1530,8 +1822,8 @@ mod tests {
         let auth = provider_data.build_auth(&state_dir).unwrap();
         match auth {
             Authentication::KeyBased(resolved) => {
-                assert_eq!(resolved.headers[0].0, "x-api-key");
-                assert_eq!(resolved.headers[0].1, "sk-ant-key");
+                assert_eq!(resolved.header_list()[0].0, "x-api-key");
+                assert_eq!(resolved.header_list()[0].1, "sk-ant-key");
             }
             _ => panic!("expected KeyBased"),
         }
@@ -1754,6 +2046,31 @@ mod tests {
         assert_eq!(Some(listed.context_window), curated.context_window);
     }
 
+    /// An exact row that states no price hands the field to models.dev, so a
+    /// model launched before the provider published a rate (glm-5.4 shipped
+    /// coding-plan-only) picks the catalog's up the day it lists one, while
+    /// everything the row does state stays authoritative.
+    #[test]
+    fn an_exact_row_without_pricing_reads_the_catalog() {
+        let (_tmp, state_dir) = temp_state_dir();
+        const CATALOG_INPUT: f64 = 1.4;
+        const CATALOG_OUTPUT: f64 = 4.4;
+        let models = HashMap::from([("glm-5.4".into(), priced_row(CATALOG_INPUT, CATALOG_OUTPUT))]);
+        let index = catalog_index(
+            "zai",
+            "@ai-sdk/openai-compatible",
+            Some("https://api.z.ai/api/paas/v4"),
+            models,
+        );
+        super::seed_catalog_for_tests(index, state_dir);
+
+        let model = Model::from_spec("zai/glm-5.4").unwrap();
+        assert_eq!(model.pricing.input, CATALOG_INPUT);
+        assert_eq!(model.pricing.output, CATALOG_OUTPUT);
+        assert_eq!(model.context_window, 1_000_000, "the row keeps its word");
+        assert!(model.supports_vision());
+    }
+
     /// Curated rows match by prefix, so `grok-4.6` answers for every id
     /// starting with it. That guess loses to models.dev naming the exact model,
     /// or the next release in an existing family bills at its predecessor's
@@ -1867,21 +2184,41 @@ mod tests {
         assert!(data.provider(catalog_id).is_none());
     }
 
-    /// Its models are covered by the pay as you go `zai` entry, and are priced
-    /// at zero here because the plan already paid for them.
+    /// The plan prepaid its models, so it is never served and its zeros never
+    /// price anything. Its limits still describe a model only the plan lists,
+    /// and the provider's own entry wins wherever it has the model.
     #[test]
-    fn plan_priced_provider_is_dropped_entirely() {
+    fn plan_route_lends_limits_but_never_rates() {
         let (_tmp, state_dir) = temp_state_dir();
-        let index = single_provider_catalog(
-            ZAI_PLAN_ID,
-            "@ai-sdk/openai-compatible",
-            Some("https://api.z.ai/api/coding/paas/v4"),
-        );
+        let plan_rows = HashMap::from([
+            (UNLISTED_MODEL.into(), documented_row(true)),
+            (LISTED_MODEL.into(), documented_row(true)),
+        ]);
+        let own_rows = HashMap::from([(
+            LISTED_MODEL.into(),
+            priced_row(PAID_INPUT_PRICE, UNLISTED_OUTPUT_PRICE),
+        )]);
+        let mut index = catalog_index(ZAI_PLAN_ID, CHAT_NPM, Some(CATALOG_API_URL), plan_rows);
+        index.extend(catalog_index(
+            ZAI_SLUG,
+            CHAT_NPM,
+            Some(CATALOG_API_URL),
+            own_rows,
+        ));
         let data = CatalogData::from_index(index, &state_dir);
 
         assert!(data.provider(ZAI_PLAN_ID).is_none());
         assert!(data.model_meta(ZAI_PLAN_ID, UNLISTED_MODEL).is_none());
-        assert!(data.model_meta("zai", UNLISTED_MODEL).is_none());
+        let lent = data.model_meta(ZAI_SLUG, UNLISTED_MODEL).unwrap();
+        assert_eq!(lent.context, Some(UNLISTED_CONTEXT));
+        assert_eq!(lent.supports_vision, Some(true));
+        assert!(lent.pricing.is_none());
+        let own = data.model_meta(ZAI_SLUG, LISTED_MODEL).unwrap();
+        assert_eq!(
+            own.pricing.as_ref().map(|pricing| pricing.input),
+            Some(PAID_INPUT_PRICE)
+        );
+        assert_eq!(own.context, None, "the provider's own row is the answer");
     }
 
     /// A rename only helps when the catalog id is not a slug we ship.
@@ -2017,6 +2354,33 @@ mod tests {
             Some(BUILTIN_BASE_URL),
             models,
         )
+    }
+
+    /// Opencode and catalog providers answer by the wire the catalog serves
+    /// them on: chat completions sends a level for `adaptive`, the messages
+    /// wire spells the mode itself. A Zen id can name its sub-provider.
+    #[test_case("opencode/listed", Some(Effort::High) ; "zen_on_chat_completions")]
+    #[test_case("opencode/messages-sub/listed", None ; "zen_sub_provider_on_messages")]
+    #[test_case("opencode-go/listed", None ; "go_on_messages")]
+    #[test_case("chat-catalog/listed", Some(Effort::High) ; "catalog_provider_on_chat_completions")]
+    #[test_case("messages-sub/listed", None ; "catalog_provider_on_messages")]
+    fn adaptive_effort_follows_the_catalog_wire(spec: &str, expected: Option<Effort>) {
+        let (_tmp, state_dir) = temp_state_dir();
+        let index = [
+            ("opencode", CHAT_NPM),
+            ("opencode-go", MESSAGES_NPM),
+            ("messages-sub", MESSAGES_NPM),
+            ("chat-catalog", CHAT_NPM),
+        ]
+        .into_iter()
+        .flat_map(|(id, npm)| {
+            let models = HashMap::from([(LISTED_MODEL.into(), CatalogModel::default())]);
+            catalog_index(id, npm, Some(CATALOG_API_URL), models)
+        })
+        .collect();
+        super::seed_catalog_for_tests(index, state_dir);
+
+        assert_eq!(Model::from_spec(spec).unwrap().adaptive_effort(), expected);
     }
 
     #[test]

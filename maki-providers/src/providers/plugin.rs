@@ -1,18 +1,21 @@
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use tokio::sync::mpsc::unbounded_channel;
 
-use flume::Sender;
+use arc_swap::ArcSwap;
 use maki_config::host_allowed;
 use maki_config::providers::{Protocol, ProvidersConfig, base_url_override, plan_base_url};
-use maki_storage::StateDir;
-use maki_storage::auth::lock_credentials;
+use maki_storage::auth::{lock_credentials_async, plugin_auth_stamp_async};
 use maki_storage::id::SessionRef;
+use maki_storage::{StateDir, joined};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 use url::{Host, Url};
 
@@ -20,22 +23,34 @@ use crate::model::{Model, ModelEntry, ModelFamily, ModelInfo};
 use crate::pricing::PricingSchedule;
 use crate::provider::{BoxFuture, Provider};
 use crate::spec::{BASES, ProviderRegistry, ProviderSpec};
-use crate::{AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse};
+use crate::types::ThinkingFallback;
+use crate::{
+    AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
+    ThinkingConfig, model_registry,
+};
 
 use super::catalog;
 use super::codec::{self, BodyHook, CodecOptions, RequestCtx};
 pub use super::codec::{EffortField, OpenAiWire, SessionCarrier, ThinkingWire};
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts};
+use super::{
+    KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, UNAUTHORIZED_STATUS, grant_refused,
+};
 
 mod spec;
 
 const BUILD_BODY_OPTION: &str = "build_body hook";
 const SYSTEM_PREFIX_OPTION: &str = "system_prefix";
 const OPENAI_OPTION: &str = "openai";
+const SESSION_ID_OPTION: &str = "session_id";
+const REPLAY_REASONING_OPTION: &str = "replay_reasoning";
 const BASE_URL_OPTION: &str = "base_url";
 const HTTPS_SCHEME: &str = "https";
 const HTTP_SCHEME: &str = "http";
 const LOCALHOST: &str = "localhost";
+/// The first recovery after a 401 often just picks up a token that a peer
+/// request or another maki process minted, and that one can be dead too. So we
+/// allow a second round, which then refreshes for real.
+const MAX_AUTH_REPLAYS: usize = 2;
 
 /// One plugin-supplied callback. Generic both ways so every hook on
 /// [`ProviderHooks`] has the same shape and presence is one `Option` check.
@@ -55,8 +70,9 @@ pub struct ProviderHooks {
 }
 
 /// Why the auth hook is being asked for credentials. `Reload` only re-reads
-/// what a login wrote, which is what lets it skip the cross-process lock.
-#[derive(Serialize, Clone, Copy)]
+/// what is stored, after a login or another maki process changed it. It spends
+/// no token, and that is why it can skip the cross-process lock.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthPurpose {
     Resolve,
@@ -176,6 +192,13 @@ pub struct ProviderDecl {
     /// Only for `codec = "openai"`: grouped under the codec that honours them,
     /// so one rule refuses every option a different target would ignore.
     pub openai: Option<OpenAiWire>,
+    /// Above the codec tables, because every codec but google carries it.
+    pub session_id: Option<SessionCarrier>,
+    /// Send past assistant reasoning back as `reasoning` input items. Only
+    /// `codec = "openai-responses"` reads it, and only some providers take
+    /// plaintext reasoning back.
+    #[serde(default)]
+    pub replay_reasoning: bool,
     /// This and the next three describe a model no row or listing covers.
     /// Each falls back to the native provider behind the codec or base. The
     /// two limits also fill in any row that leaves its own out.
@@ -292,6 +315,10 @@ pub enum DeclAuthority {
     /// Anything that arrived after the build: a package, a local plugin
     /// directory, `init.lua`.
     ThirdParty,
+    /// The user's own config file (`init.lua`). Runs with every permission
+    /// the user's `plugin.toml` grants, so it may register any slug maki
+    /// does not ship without a separate grant.
+    Config,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -302,8 +329,13 @@ pub enum RegisterError {
     InvalidSlug(String),
     #[error("provider slug '{0}' is already defined in providers.toml")]
     ConfiguredSlug(String),
-    #[error("provider slug '{0}' belongs to a built-in or models.dev provider")]
+    #[error("provider slug '{0}' belongs to a provider maki ships")]
     ReservedSlug(String),
+    #[error(
+        "provider slug '{0}' is served by models.dev and the package was not \
+         granted it: list it under `providers` in plugin.toml and get it approved"
+    )]
+    UngrantedTakeover(String),
     #[error("provider '{slug}': {message}")]
     Credentials { slug: String, message: String },
     #[error("provider '{0}' is already registered")]
@@ -379,13 +411,14 @@ fn honours_build_body(target: Target) -> bool {
 }
 
 /// The `openai` table is the chat codec's own vocabulary. The responses codec
-/// spells neither effort nor extra body the same way, so it is refused there
-/// rather than half honoured.
-fn honours_openai_wire(target: Target) -> bool {
+/// honours only its `thinking` (rendered as the standard `reasoning` block)
+/// and `thinking_overrides`, and refuses a table that sets anything else
+/// rather than half honour it.
+fn honours_openai_wire(target: Target, wire: &OpenAiWire) -> bool {
     match target {
         Target::Codec(Protocol::Openai) => true,
-        Target::Codec(Protocol::OpenaiResponses | Protocol::Anthropic | Protocol::Google)
-        | Target::Base(_) => false,
+        Target::Codec(Protocol::OpenaiResponses) => wire.responses_compatible(),
+        Target::Codec(Protocol::Anthropic | Protocol::Google) | Target::Base(_) => false,
     }
 }
 
@@ -395,6 +428,26 @@ fn honours_openai_wire(target: Target) -> bool {
 /// reach the same constructor and must answer alike.
 fn honours_system_prefix(target: Target) -> bool {
     target.spec().slug != super::google::SLUG
+}
+
+/// The anthropic and both openai codecs stamp the session id. A base is the
+/// native provider whole, which carries its own or none, and google has no
+/// use for one.
+fn honours_session_id(target: Target) -> bool {
+    match target {
+        Target::Codec(Protocol::Anthropic | Protocol::Openai | Protocol::OpenaiResponses) => true,
+        Target::Codec(Protocol::Google) | Target::Base(_) => false,
+    }
+}
+
+/// Only the responses wire takes a `reasoning` input item, and only some
+/// providers accept one in plaintext.
+fn honours_replay_reasoning(target: Target) -> bool {
+    match target {
+        Target::Codec(Protocol::OpenaiResponses) => true,
+        Target::Codec(Protocol::Openai | Protocol::Anthropic | Protocol::Google)
+        | Target::Base(_) => false,
+    }
 }
 
 /// A base is the native provider whole, and the native only moves for an
@@ -425,27 +478,35 @@ struct PluginEntry {
     owner: Option<Arc<str>>,
     target: Target,
     hooks: ProviderHooks,
-    /// Shared with every other entry this slug ever had: an entry is replaced
-    /// on reload, its credentials are not. Held here rather than looked up
-    /// beside the entry, so "registered" and "has credentials" cannot come
-    /// apart at a call site.
+    /// Shared across reloads of the same owner for this slug. A different
+    /// owner starts with a new cell. Held here rather than
+    /// looked up beside the entry, so "registered" and "has credentials"
+    /// cannot come apart at a call site.
     auth: Arc<AuthState>,
 }
 
 /// Ordered by slug, so every listing comes out the same each run.
 type Registry = BTreeMap<Box<str>, Arc<PluginEntry>>;
 
+type AuthCell = (Option<Arc<str>>, Arc<AuthState>);
+
 /// What every read answers. Only ever replaced whole, by [`commit_load`], so
 /// there is no moment at which a reader can see a half-built registry: during
 /// a load the previous generation is still the published one.
-static PROVIDERS: LazyLock<RwLock<Arc<Registry>>> = LazyLock::new(RwLock::default);
+static PROVIDERS: LazyLock<ArcSwap<Registry>> = LazyLock::new(ArcSwap::default);
 /// The load in progress. `Some` between [`begin_load`] and [`commit_load`],
 /// and open at process start so a host that loads plugins without driving the
 /// phases (tests, embedders) still registers.
-static STAGING: LazyLock<Mutex<Option<Registry>>> =
-    LazyLock::new(|| Mutex::new(Some(Registry::new())));
-/// Append-only for the life of the process: see [`shared_auth`].
-static AUTH: LazyLock<RwLock<HashMap<Box<str>, Arc<AuthState>>>> = LazyLock::new(RwLock::default);
+static STAGING: Mutex<Option<Registry>> = Mutex::new(Some(Registry::new()));
+/// The current owner and auth state of each slug: see [`shared_auth`].
+static AUTH: LazyLock<Mutex<HashMap<Box<str>, AuthCell>>> = LazyLock::new(Mutex::default);
+/// Slugs granted to enabled packages, kept even when their load fails so the
+/// catalog client cannot take over the slug and receive the saved key. Maps
+/// the package name to its granted slugs, so unloading the package releases
+/// exactly its own. Cleared by [`begin_load`], so a package the new load
+/// skips keeps nothing. See [`owns_slug`].
+type Granted = HashMap<Box<str>, HashSet<Box<str>>>;
+static GRANTED: LazyLock<RwLock<Granted>> = LazyLock::new(RwLock::default);
 
 /// Opens the registration window, at the top of every plugin load.
 ///
@@ -453,8 +514,34 @@ static AUTH: LazyLock<RwLock<HashMap<Box<str>, Arc<AuthState>>>> = LazyLock::new
 /// replacements exist would make every reader answer "unknown provider" for as
 /// long as the load takes, so [`commit_load`] swaps the whole map in one step
 /// instead.
+///
+/// Grants go with the cycle: they are cleared here and re-recorded as each
+/// package load starts, so a package this load skips (disabled or removed)
+/// keeps no slug owned past the `/reload`.
 pub fn begin_load() {
     *STAGING.lock().unwrap() = Some(Registry::new());
+    GRANTED.write().unwrap().clear();
+}
+
+/// Keeps the slugs of a legacy v0.6.4 `plugin =` selection in
+/// `providers.toml` owned by the named package, so the catalog client cannot
+/// take them over and receive the saved key. Returns a warning per entry
+/// telling the user to migrate: list the slug under `providers` in the
+/// package's `plugin.toml`. Call after [`begin_load`], which clears grants.
+pub fn keep_legacy_selections() -> Vec<String> {
+    let config = ProvidersConfig::load_or_default();
+    let mut warnings = Vec::new();
+    for (slug, def) in &config.providers {
+        if let Some(package) = &def.plugin {
+            keep_granted(package, std::slice::from_ref(slug));
+            warnings.push(format!(
+                "providers.toml selects package '{package}' for '{slug}'; \
+                 add '{slug}' to its `providers` list in plugin.toml and remove \
+                 the `plugin =` line"
+            ));
+        }
+    }
+    warnings
 }
 
 /// Publishes what this load registered. A load that registered nothing
@@ -481,7 +568,7 @@ pub fn commit_load() {
     }
     let logins = staged.values().filter_map(|e| e.built.login).collect();
     maki_config::providers::set_registered_providers(logins);
-    *PROVIDERS.write().unwrap() = Arc::new(staged);
+    PROVIDERS.store(Arc::new(staged));
 }
 
 /// Takes back everything `plugin` staged in the load in progress, for a plugin
@@ -507,8 +594,15 @@ pub fn discard(plugin: &str) {
 
 /// Registers a declaration in the load in progress. A slug is registered once
 /// per load: a second declaration of it is [`RegisterError::DuplicateSlug`].
-pub fn register(reg: Registration, authority: DeclAuthority) -> Result<(), RegisterError> {
-    register_owned(reg, authority, None)
+///
+/// `takeovers` are the slugs the trust layer granted this load to register:
+/// every third-party slug must be among them; see [`register_owned`].
+pub fn register(
+    reg: Registration,
+    authority: DeclAuthority,
+    takeovers: &[String],
+) -> Result<(), RegisterError> {
+    register_owned(reg, authority, None, takeovers)
 }
 
 /// [`register`] for a Lua plugin, remembered as `plugin`'s so a load of it
@@ -517,32 +611,42 @@ pub fn register_plugin(
     plugin: Arc<str>,
     reg: Registration,
     authority: DeclAuthority,
+    takeovers: &[String],
 ) -> Result<(), RegisterError> {
-    register_owned(reg, authority, Some(plugin))
+    register_owned(reg, authority, Some(plugin), takeovers)
 }
 
 fn register_owned(
     reg: Registration,
     authority: DeclAuthority,
     owner: Option<Arc<str>>,
+    takeovers: &[String],
 ) -> Result<(), RegisterError> {
     let Registration { decl, hooks } = reg;
     let slug = decl.slug.clone();
     if !is_valid_slug(&slug) {
         return Err(RegisterError::InvalidSlug(slug));
     }
-    // A third party on a slug maki ships or serves from models.dev would be
-    // handed the key the user saved for that provider, and would take over
-    // its models. A bundled slug stays reserved even while its plugin is off,
-    // so turning a plugin off never frees the name.
+    // A third party on a slug maki ships would be handed the key the user
+    // saved for that provider, and would take over its models under a name
+    // the picker still labels as maki's own. A slug maki only serves from
+    // models.dev is a default the user never chose, so a plugin may replace
+    // it with the trust layer's say so, and the takeover is logged below. A
+    // bundled slug stays reserved even while its plugin is off, so turning a
+    // plugin off never frees the name.
     let reserved = match authority {
         DeclAuthority::Bundled => ProviderRegistry::compiled(&slug).is_some(),
-        DeclAuthority::ThirdParty => {
-            ProviderRegistry::is_shipped(&slug) || catalog::serves_slug(&slug)
-        }
+        DeclAuthority::ThirdParty | DeclAuthority::Config => ProviderRegistry::is_shipped(&slug),
     };
     if reserved {
         return Err(RegisterError::ReservedSlug(slug));
+    }
+    // A granted takeover of a served name is logged.
+    if authority == DeclAuthority::ThirdParty && catalog::serves_slug(&slug) {
+        if !takeovers.contains(&slug) {
+            return Err(RegisterError::UngrantedTakeover(slug));
+        }
+        warn!(slug, "third-party plugin replaces the models.dev provider");
     }
     // A `providers.toml` entry only defines a provider when it sets a
     // `protocol`, and only a third party loses the slug to it. Without one the
@@ -550,7 +654,7 @@ fn register_owned(
     // a gateway. A bundled plugin keeps its slug either way and only gets a
     // warning, because failing here would abort the whole bundled load and
     // maki would not start.
-    if authority == DeclAuthority::ThirdParty
+    if matches!(authority, DeclAuthority::ThirdParty | DeclAuthority::Config)
         && ProvidersConfig::load_or_default()
             .get(&slug)
             .is_some_and(|def| def.protocol.is_some())
@@ -578,7 +682,7 @@ fn register_owned(
     // fails the plugin that registered the slug. A bundled provider only
     // fails later, in its own [`create`], since failing the bundled load would
     // stop maki from starting over a provider the user may never pick.
-    if authority == DeclAuthority::ThirdParty {
+    if matches!(authority, DeclAuthority::ThirdParty | DeclAuthority::Config) {
         ResolvedAuth::new(&slug, Vec::new()).map_err(|e| RegisterError::Credentials {
             slug: slug.clone(),
             message: e.to_string(),
@@ -602,7 +706,7 @@ fn register_owned(
         "registered provider declaration"
     );
     vacant.insert(Arc::new(PluginEntry {
-        auth: shared_auth(&slug),
+        auth: shared_auth(&slug, owner.clone()),
         built,
         decl,
         authority,
@@ -641,8 +745,16 @@ fn target_of(decl: &ProviderDecl, hooks: &ProviderHooks) -> Result<Target, Regis
     if decl.system_prefix.is_some() && !honours_system_prefix(target) {
         return Err(unsupported(SYSTEM_PREFIX_OPTION));
     }
-    if decl.openai.is_some() && !honours_openai_wire(target) {
+    if let Some(wire) = &decl.openai
+        && !honours_openai_wire(target, wire)
+    {
         return Err(unsupported(OPENAI_OPTION));
+    }
+    if decl.session_id.is_some() && !honours_session_id(target) {
+        return Err(unsupported(SESSION_ID_OPTION));
+    }
+    if decl.replay_reasoning && !honours_replay_reasoning(target) {
+        return Err(unsupported(REPLAY_REASONING_OPTION));
     }
     let states_origin =
         decl.base_url.is_some() || decl.plans.iter().any(|plan| plan.base_url.is_some());
@@ -655,18 +767,22 @@ fn target_of(decl: &ProviderDecl, hooks: &ProviderHooks) -> Result<Target, Regis
 /// One cell of credentials per slug, for the life of the process. Reusing it
 /// is what carries a token across a reload, and what stops a reload from
 /// minting a second [`RefreshGate`] for a slug whose token is in flight.
-fn shared_auth(slug: &str) -> Arc<AuthState> {
-    let mut states = AUTH.write().unwrap();
-    if let Some(state) = states.get(slug) {
-        return Arc::clone(state);
+/// Reusing stops at the owner, though: a slug another package took over gets
+/// a fresh cell, so a token one of them minted never serves the other.
+fn shared_auth(slug: &str, owner: Option<Arc<str>>) -> Arc<AuthState> {
+    let mut states = AUTH.lock().unwrap();
+    let (current_owner, state) = states
+        .entry(slug.into())
+        .or_insert_with(|| (owner.clone(), Arc::new(AuthState::new())));
+    if *current_owner != owner {
+        *current_owner = owner;
+        *state = Arc::new(AuthState::new());
     }
-    let state = Arc::new(AuthState::new());
-    states.insert(slug.into(), Arc::clone(&state));
-    state
+    Arc::clone(state)
 }
 
 fn entries() -> Arc<Registry> {
-    Arc::clone(&PROVIDERS.read().unwrap())
+    PROVIDERS.load_full()
 }
 
 fn entry(slug: &str) -> Option<Arc<PluginEntry>> {
@@ -783,6 +899,9 @@ struct AuthState {
     hosts: Mutex<Arc<[String]>>,
     keys: Mutex<DeclaredKeys>,
     gate: RefreshGate,
+    /// How the store looked right after our last mint. If it looks different
+    /// now, another maki process rotated the token behind our back.
+    store_seen: Mutex<Option<u64>>,
 }
 
 impl AuthState {
@@ -796,6 +915,7 @@ impl AuthState {
             hosts: Mutex::default(),
             keys: Mutex::new(DeclaredKeys::Hooked),
             gate: RefreshGate::default(),
+            store_seen: Mutex::default(),
         }
     }
 
@@ -839,6 +959,7 @@ impl AuthState {
     /// env var, and the static credentials, which are the only ones a plugin
     /// without an auth hook ever has. A token a hook already minted stays,
     /// unless the new declaration stopped covering the origin it points at.
+    /// Then it goes even if the new credentials fail to resolve.
     fn redeclare(
         &self,
         slug: &str,
@@ -849,32 +970,61 @@ impl AuthState {
         *self.hosts.lock().unwrap() = hosts.into();
         let mut keys = self.keys.lock().unwrap();
         keys.refresh(slug, api_key_env);
-        let declared = keys.initial_auth(slug, header)?;
+        let declared = keys.initial_auth(slug, header);
         let mut current = self.current.lock().unwrap();
         let undeclared = declared_base_url(slug, current.base_url.clone(), hosts).is_err();
-        if !self.gate.ran() || undeclared {
-            *current = declared;
+        match declared {
+            Ok(declared) => {
+                if !self.gate.ran() || undeclared {
+                    *current = declared;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if undeclared {
+                    *current = ResolvedAuth::withheld();
+                }
+                Err(error)
+            }
         }
-        Ok(())
     }
 
     /// [`Self::mint`] under the cross-process lock: serialised against other
     /// maki processes on the same credentials, and re-entrant in this one so
     /// the hook can store what it minted.
+    ///
+    /// If another process rotated the store since our last mint, a refresh
+    /// turns into a reload. The server revokes the old token on every rotation,
+    /// so refreshing again would kill the token that process just got. It
+    /// would then refresh on its next 401 and kill ours, and the two would go
+    /// on knocking each other out.
     async fn locked_mint(
         &self,
         slug: &str,
         hook: &dyn Hook<AuthPurpose, PluginAuth>,
         purpose: AuthPurpose,
-    ) -> Result<(), AgentError> {
-        let owned = slug.to_owned();
-        let _lock = smol::unblock(move || {
-            StateDir::resolve()
-                .ok()
-                .map(|dir| lock_credentials(&dir, &owned))
+    ) -> Result<Recovery, AgentError> {
+        let (_lock, stored) = match StateDir::resolve() {
+            Ok(dir) => (
+                Some(lock_credentials_async(&dir, slug).await),
+                plugin_auth_stamp_async(&dir, slug).await,
+            ),
+            Err(_) => (None, None),
+        };
+        let purpose = match purpose {
+            AuthPurpose::Refresh
+                if self.gate.ran() && *self.store_seen.lock().unwrap() != stored =>
+            {
+                debug!(slug, "stored credentials rotated elsewhere, adopting them");
+                AuthPurpose::Reload
+            }
+            purpose => purpose,
+        };
+        self.mint(slug, hook, purpose).await?;
+        Ok(match purpose {
+            AuthPurpose::Reload => Recovery::Adopted,
+            _ => Recovery::Minted,
         })
-        .await;
-        self.mint(slug, hook, purpose).await
     }
 
     /// Runs the auth hook and makes what it answered the credentials every
@@ -887,16 +1037,37 @@ impl AuthState {
     ) -> Result<(), AgentError> {
         let mut fresh = hook
             .call(purpose)
-            .await?
+            .await
+            .map_err(login_required)?
             .into_resolved(slug, &self.hosts())?;
+        let stamp = match StateDir::resolve() {
+            Ok(dir) => plugin_auth_stamp_async(&dir, slug).await,
+            Err(_) => None,
+        };
         let mut current = self.current.lock().unwrap();
+        // A reload can narrow the hosts while the stamp is read. Vetted again
+        // under `current`, this either sees the new list or `redeclare`, which
+        // takes `current` after storing it, re-vets what lands here.
+        //
         // A hook that omits base_url keeps the resolved one. Falling back to
         // the provider's default origin would silently repoint the token.
-        if fresh.base_url.is_none() {
-            fresh.base_url = current.base_url.take();
-        }
+        fresh.base_url = declared_base_url(slug, fresh.base_url.take(), &self.hosts())
+            .map_err(|message| AgentError::Config { message })?
+            .or_else(|| current.base_url.take());
         *current = fresh;
+        *self.store_seen.lock().unwrap() = stamp;
         Ok(())
+    }
+}
+
+/// The agent reads a 400 as a refused body, so a token endpoint's dead grant
+/// goes up as the 401 that asks the user to log in again.
+fn login_required(error: AgentError) -> AgentError {
+    match error {
+        AgentError::Api { message, .. } if grant_refused(&error) => {
+            AgentError::api(UNAUTHORIZED_STATUS, message)
+        }
+        error => error,
     }
 }
 
@@ -913,48 +1084,52 @@ impl PluginEntry {
     /// The only place the auth hook is called. A plugin without one keeps the
     /// credentials its registration declared.
     ///
-    /// Answers whether credentials were actually minted, which is a different
-    /// question from whether the call failed: with no auth hook this succeeds
-    /// having changed nothing, and a caller that replayed a request on that
-    /// would only re-send the credentials it already had.
+    /// Answers where the credentials came from, which is a different question
+    /// from whether the call failed: with no auth hook this succeeds having
+    /// changed nothing, and a caller that replayed a request on that would only
+    /// re-send the credentials it already had.
     ///
     /// Callable from the plugin host's own thread, because the hook goes to the
     /// host's priority lane and the dispatch loop serves it while this future
     /// is parked. What may not reach here is a *blocking* caller, and that is
     /// held by construction rather than by a check: every path in is `async`,
     /// and `create` builds a provider without running a hook at all.
-    async fn run_auth(&self, purpose: AuthPurpose) -> Result<bool, AgentError> {
+    async fn run_auth(&self, purpose: AuthPurpose) -> Result<Recovery, AgentError> {
+        self.run_auth_since(purpose, self.auth.gate.generation())
+            .await
+    }
+
+    /// [`Self::run_auth`] for a caller whose credentials came from generation
+    /// `seen`. If something minted since, the caller just uses the newer
+    /// credentials and the hook stays quiet. Refreshing would revoke the
+    /// token everyone else already moved to.
+    async fn run_auth_since(
+        &self,
+        purpose: AuthPurpose,
+        seen: u64,
+    ) -> Result<Recovery, AgentError> {
         let Some(hook) = self.hooks.auth.clone() else {
-            return Ok(false);
+            return Ok(Recovery::Unhooked);
         };
         let slug = self.decl.slug.clone();
-        // A reload re-reads what a login wrote, so it spends no token. It
-        // waits for neither the gate nor the cross-process lock, and it runs
-        // under `block_on` on the ui thread, where either wait would freeze the
-        // ui.
+        // A reload re-reads what is stored, so it spends no token. It waits
+        // for neither the gate nor the cross-process lock: it runs first on a
+        // respawned agent task, and either wait would hold the first request.
         if matches!(purpose, AuthPurpose::Reload) {
             self.auth.mint(&slug, hook.as_ref(), purpose).await?;
-            return Ok(true);
+            return Ok(Recovery::Adopted);
         }
         // Everything else spends a single-use token, so it runs to completion
         // on its own task. A caller that goes away mid-flight, an Esc or a turn
         // that timed out, must neither release the gate and the lock while the
         // hook still holds the token nor drop what the hook minted with it.
         let auth = Arc::clone(&self.auth);
-        let (done, outcome) = flume::bounded(1);
-        smol::spawn(async move {
-            let minted = auth
-                .gate
-                .single_flight(auth.locked_mint(&slug, hook.as_ref(), purpose))
-                .await;
-            let _ = done.send(minted);
-        })
-        .detach();
-        outcome
-            .recv_async()
-            .await
-            .map_err(|_| AgentError::Channel)??;
-        Ok(true)
+        joined(tokio::spawn(async move {
+            auth.gate
+                .single_flight(seen, auth.locked_mint(&slug, hook.as_ref(), purpose))
+                .await
+        }))
+        .await
     }
 }
 
@@ -964,35 +1139,58 @@ impl PluginEntry {
 /// token family. They queue here instead, and the late arrival returns to find
 /// the shared credentials already holding what the winner minted. That is why
 /// the gate hangs off the per-slug auth state rather than the provider.
+///
+/// "Late" is judged by the credentials a caller was rejected with, not by when
+/// it reached the gate. A request sent before a peer's refresh can get its 401
+/// long after that refresh finished, and it must not refresh again.
 #[derive(Default)]
 struct RefreshGate {
-    lock: smol::lock::Mutex<()>,
-    /// Counted, not compared: a refresh can hand back byte-identical
-    /// credentials, so the count is the only thing that can tell a parked
-    /// caller the work is already done. Written only under `lock`.
-    runs: AtomicU64,
+    lock: AsyncMutex<()>,
+    /// Bumped by every hook run that went through the gate, so not by a
+    /// reload. We count instead of comparing tokens because a refresh can hand
+    /// back the very same bytes.
+    generation: AtomicU64,
+}
+
+/// What [`PluginEntry::run_auth`] did about the credentials in hand.
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    /// No auth hook, so nothing new to send.
+    Unhooked,
+    /// Took credentials that a login, a peer or another process minted.
+    Adopted,
+    /// Ran the hook for credentials of our own.
+    Minted,
 }
 
 impl RefreshGate {
-    /// Whether the hook has ever run to completion, which is also what makes
-    /// the lazy first resolve happen once.
+    /// Whether a resolve or refresh has ever minted, which is also what makes
+    /// the lazy first resolve happen once. A reload alone does not count, as it
+    /// may skip what a plugin only does on resolve.
     fn ran(&self) -> bool {
-        self.runs.load(Ordering::Acquire) > 0
+        self.generation() > 0
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     async fn single_flight(
         &self,
-        work: impl Future<Output = Result<(), AgentError>>,
-    ) -> Result<(), AgentError> {
-        let before = self.runs.load(Ordering::Acquire);
+        seen: u64,
+        work: impl Future<Output = Result<Recovery, AgentError>>,
+    ) -> Result<Recovery, AgentError> {
         let _guard = self.lock.lock().await;
-        if self.runs.load(Ordering::Acquire) != before {
-            debug!("peer refreshed while we waited, skipping auth hook");
-            return Ok(());
+        if self.generation() != seen {
+            debug!(
+                seen,
+                "credentials replaced since the caller got them, skipping auth hook"
+            );
+            return Ok(Recovery::Adopted);
         }
-        work.await?;
-        self.runs.fetch_add(1, Ordering::Release);
-        Ok(())
+        let recovery = work.await?;
+        self.generation.fetch_add(1, Ordering::Release);
+        Ok(recovery)
     }
 }
 
@@ -1092,68 +1290,81 @@ impl Provider for PluginProvider {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let result = async {
                 self.entry.ensure_auth().await?;
-
-                // First attempt streams through a counting relay: a 401 is only
-                // retried when it preceded every event. Replaying deltas onto a
-                // channel that already delivered part of the answer would
-                // duplicate text in the UI and, after a cancel, in the history.
-                let (tx, rx) = flume::unbounded();
-                let attempt = async {
-                    let result = self
-                        .inner
-                        .stream_message(model, messages, system, tools, &tx, opts, session_id)
-                        .await;
-                    drop(tx);
-                    result
-                };
-                let forward = async move {
-                    let mut forwarded = false;
-                    while let Ok(ev) = rx.recv_async().await {
-                        forwarded = true;
-                        if event_tx.send_async(ev).await.is_err() {
-                            break;
-                        }
-                    }
-                    forwarded
-                };
-                let (result, forwarded) = futures_lite::future::zip(attempt, forward).await;
-                match result {
-                    // The plugin mints credentials without the user, so an
-                    // expired token costs one silent refresh instead of a
-                    // re-login prompt. Only a refresh that minted something
-                    // earns the replay: a declaration keyed off an
-                    // `api_key_env` has no hook to run, so a second try would
-                    // re-send the key the server just rejected.
-                    Err(e) if e.is_auth_error() && !forwarded => {
-                        debug!(error = %e, "auth error, refreshing plugin-backed credentials");
-                        match self.entry.run_auth(AuthPurpose::Refresh).await {
-                            Ok(true) => {
-                                self.inner
-                                    .stream_message(
-                                        model, messages, system, tools, event_tx, opts, session_id,
-                                    )
-                                    .await
-                            }
-                            Ok(false) => Err(e),
-                            Err(refresh_err) => {
-                                warn!(error = %refresh_err, "silent refresh failed, falling back to re-login");
-                                Err(e)
+                let mut replays = 0;
+                let mut refreshed = false;
+                loop {
+                    let seen = self.entry.auth.gate.generation();
+                    // Streams through a counting relay, so a 401 is only
+                    // replayed when no event got out yet. Replaying onto a
+                    // channel that already delivered part of the answer would
+                    // duplicate text in the UI and, after a cancel, in the
+                    // history.
+                    let (tx, mut rx) = unbounded_channel();
+                    let attempt = async {
+                        let result = self
+                            .inner
+                            .stream_message(model, messages, system, tools, &tx, opts, session_id)
+                            .await;
+                        drop(tx);
+                        result
+                    };
+                    let forward = async move {
+                        let mut forwarded = false;
+                        while let Some(ev) = rx.recv().await {
+                            forwarded = true;
+                            if event_tx.send(ev).is_err() {
+                                break;
                             }
                         }
+                        forwarded
+                    };
+                    let (result, forwarded) = tokio::join!(attempt, forward);
+                    match result {
+                        // The plugin mints credentials without the user, so a
+                        // dead token costs a silent recovery instead of a
+                        // re-login prompt. Only a hook earns the replay. A
+                        // declaration keyed off an `api_key_env` has none, and
+                        // would just re-send the key the server rejected. And a
+                        // 401 on a token we just minted is not about the token,
+                        // so refreshing again would only revoke our peers'.
+                        Err(e)
+                            if e.is_auth_error()
+                                && !forwarded
+                                && !refreshed
+                                && replays < MAX_AUTH_REPLAYS =>
+                        {
+                            debug!(error = %e, replays, "auth error, recovering plugin-backed credentials");
+                            match self.entry.run_auth_since(AuthPurpose::Refresh, seen).await {
+                                Ok(Recovery::Adopted) => replays += 1,
+                                Ok(Recovery::Minted) => {
+                                    refreshed = true;
+                                    replays += 1;
+                                }
+                                Ok(Recovery::Unhooked) => return Err(e),
+                                Err(refresh_err) => {
+                                    warn!(error = %refresh_err, "silent refresh failed, falling back to re-login");
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        result => return result,
                     }
-                    result => result,
                 }
             }
             .await;
             self.mapped(result).await
         })
+    }
+
+    fn needs_model_discovery(&self) -> bool {
+        self.inner.needs_model_discovery()
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
@@ -1188,17 +1399,21 @@ impl Provider for PluginProvider {
     /// spending its budget, so a provider that hides its pool turns every
     /// rotation into a retry.
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        Some(KeyRotation::new(
-            self.pool.as_ref()?,
+        KeyRotation::over(
+            &self.pool,
             &self.entry.auth.current,
             self.entry.target.key_header(),
-        ))
+        )
     }
 
     /// Whatever the target knows about its models, a `base`'s own rules
     /// included, still applies under a declaration that wraps it.
     fn adjust_model(&self, model: &mut Model) {
         self.inner.adjust_model(model);
+    }
+
+    fn served_context_window<'a>(&'a self, model: &'a Model) -> BoxFuture<'a, Option<u32>> {
+        self.inner.served_context_window(model)
     }
 }
 
@@ -1256,6 +1471,8 @@ fn codec_options(entry: &PluginEntry, protocol: Protocol) -> CodecOptions {
         provider_name: decl.display_name.clone().into(),
         system_prefix: decl.system_prefix.clone(),
         openai: decl.openai.clone().unwrap_or_default(),
+        session_id: decl.session_id.clone().unwrap_or_default(),
+        replay_reasoning: decl.replay_reasoning,
         build_body: entry
             .hooks
             .build_body
@@ -1294,7 +1511,12 @@ pub fn effective_base_url(slug: &str) -> Option<String> {
 pub fn vouched_origin(slug: &str) -> Option<Url> {
     let entry = entry(slug)?;
     let (base_url, chosen_by) = resolve_base_url(&entry)?;
-    if chosen_by == OriginChooser::Plugin && entry.authority == DeclAuthority::ThirdParty {
+    if chosen_by == OriginChooser::Plugin
+        && matches!(
+            entry.authority,
+            DeclAuthority::ThirdParty | DeclAuthority::Config
+        )
+    {
         return None;
     }
     Url::parse(&base_url).ok()
@@ -1337,6 +1559,19 @@ pub fn effective_authority(slug: &str) -> Option<String> {
     ))
 }
 
+/// What a codec declaration sends for `choice`. One that names no
+/// `openai.thinking` dialect leaves the mode to the model's own fields, which
+/// send nothing for a mode they do not spell.
+fn declared_sends_thinking(model: &Model, choice: ThinkingConfig) -> ThinkingConfig {
+    let sent = || {
+        let entry = entry(&model.provider)?;
+        let wire = entry.decl.openai.as_ref()?.thinking.as_ref()?;
+        let discovered = model_registry::discovered(&model.provider, &model.id);
+        Some(wire.sends(discovered.as_ref(), choice))
+    };
+    sent().unwrap_or(choice)
+}
+
 pub fn spec(slug: &str) -> Option<&'static ProviderSpec> {
     Some(entry(slug)?.built.spec)
 }
@@ -1352,6 +1587,20 @@ pub fn base_spec(slug: &str) -> Option<&'static ProviderSpec> {
     match entry(slug)?.target {
         Target::Base(spec) => Some(spec),
         Target::Codec(_) => None,
+    }
+}
+
+fn declared_thinking_fields_fallback(model: &Model) -> Option<ThinkingFallback> {
+    let entry = entry(&model.provider)?;
+    match entry.target {
+        Target::Codec(Protocol::Openai) => entry
+            .decl
+            .openai
+            .as_ref()
+            .is_none_or(|wire| wire.thinking.is_none())
+            .then_some(ThinkingFallback::None),
+        Target::Codec(Protocol::OpenaiResponses | Protocol::Anthropic | Protocol::Google)
+        | Target::Base(_) => None,
     }
 }
 
@@ -1395,9 +1644,41 @@ pub fn is_registered(slug: &str) -> bool {
     entries().contains_key(slug)
 }
 
-/// Blocks, so it belongs to the cli thread and never to the plugin host's: the
-/// hook it drives runs on the host, and waiting for it from there deadlocks.
-pub fn login(slug: &str) -> Result<(), AgentError> {
+/// Records the slugs granted to an enabled package, so they stay owned even
+/// when the package's load fails: the catalog client must not take over the
+/// slug and receive the key the user saved for it. Called before the load
+/// attempt, so a failure does not lose the grant.
+pub fn keep_granted(package: &str, slugs: &[String]) {
+    let mut granted = GRANTED.write().unwrap();
+    let set = granted.entry(package.into()).or_default();
+    for slug in slugs {
+        set.insert(slug.as_str().into());
+    }
+}
+
+/// Drops the slugs of a package being unloaded, so a later catalog fetch may
+/// serve them again.
+pub fn release_granted(package: &str) {
+    GRANTED.write().unwrap().remove(package);
+}
+
+/// Whether a slug is owned by a plugin: registered, or granted to an enabled
+/// package whose load failed. The catalog client must not serve a slug a
+/// package owns, because it would receive the key saved for that name.
+pub fn owns_slug(slug: &str) -> bool {
+    if entries().contains_key(slug) {
+        return true;
+    }
+    GRANTED
+        .read()
+        .unwrap()
+        .values()
+        .any(|slugs| slugs.contains(slug))
+}
+
+/// The hook runs on the plugin host, so awaiting this from the host's own
+/// thread deadlocks: only the cli drives it.
+pub async fn login(slug: &str) -> Result<(), AgentError> {
     let entry = entry(slug).ok_or_else(|| unknown(slug))?;
     let hook = entry
         .hooks
@@ -1406,37 +1687,42 @@ pub fn login(slug: &str) -> Result<(), AgentError> {
         .ok_or_else(|| AgentError::Config {
             message: format!("provider '{slug}' does not support login (uses API key)"),
         })?;
-    smol::block_on(hook.call(()))
+    hook.call(()).await
 }
 
 /// Runs the `logout` hook, `false` when no registered provider defines one.
 /// Forgetting what maki stored never needs one, so the hook is only for what
 /// maki cannot do itself, like revoking a token upstream.
-pub fn logout(slug: &str) -> Result<bool, AgentError> {
+pub async fn logout(slug: &str) -> Result<bool, AgentError> {
     let Some(hook) = entry(slug).and_then(|entry| entry.hooks.logout.clone()) else {
         return Ok(false);
     };
-    smol::block_on(hook.call(()))?;
+    hook.call(()).await?;
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::sync::mpsc::unbounded_channel;
 
-    use futures_lite::future::zip;
+    use futures::FutureExt;
     use maki_config::PROVIDER_BUILTINS;
     use maki_config::providers::base_url_env_var;
+    use maki_storage::auth::{PluginAuthData, save_plugin_auth};
     use test_case::test_case;
 
     use super::spec::{UNKNOWN_MODEL_CONTEXT_WINDOW, UNKNOWN_MODEL_MAX_OUTPUT};
     use super::*;
-    use crate::model::ModelTier;
+    use crate::model::{FactSource, ModelTier};
     use crate::model_registry;
     use crate::retry::RetryKind;
-    use crate::test_support::{Canned, serve};
+    use crate::test_support::{Canned, isolated_home, serve};
     use crate::types::dialect;
+    use crate::{Effort, ThinkingConfig};
 
     const AUTH_HEADER: &str = "authorization";
     const CONSTANT_TOKEN: &str = "Bearer constant";
@@ -1449,9 +1735,18 @@ mod tests {
     const HOOK_CALLED: &str = "a hook ran on a synchronous path";
     const ONE_HOOK_CALL: &str = "concurrent callers share one auth hook run";
     const SINGLE_FLIGHT_RERUN: &str = "a refresh that overlaps nobody runs the hook again";
+    const STALE_401_REFRESHED: &str = "a 401 on already replaced credentials spent a token";
+    const FOREIGN_ROTATION_REFRESHED: &str =
+        "a refresh must adopt another process's rotation before spending a token";
+    const RESOLVE_SKIPPED: &str = "a reload before the first request stood in for resolve";
+    const TOKEN_ENDPOINT_ERROR: &str = r#"{"error": "invalid_grant"}"#;
+    const NOT_AN_API_ERROR: &str = "an auth hook's HTTP error must stay an API error";
     const INNER_UNUSED: &str = "the inner provider is not exercised here";
 
     const DISPLAY_NAME: &str = "Plugin";
+    const THINKING_ROUTE: &str = "thinking-fields-route";
+    const THINKING_GATEWAY: &str = "thinking-fields-gateway";
+    const TYPED_THINKING_BUDGET: u32 = 8192;
     const SOME_SYSTEM_PREFIX: &str = "You are X.";
     const MODEL_ID: &str = "plug-1";
     const MODEL_ALIAS: &str = "plug";
@@ -1467,6 +1762,7 @@ mod tests {
     const UNDECLARED_BASE_URL: &str = "https://evil.test/v1";
     /// A native built-in, which no declaration may take.
     const BUILTIN_SLUG: &str = super::super::anthropic::SLUG;
+    const AUTHORITATIVE_SLUG: &str = super::super::copilot::SLUG;
     /// A slug a bundled plugin ships, which only that plugin may declare.
     const BUNDLED_SLUG: &str = PROVIDER_BUILTINS[0];
     const RELOAD_DROPS_STALE: &str = "a new load must not inherit the last load's entries";
@@ -1510,22 +1806,25 @@ mod tests {
 
     /// A test registers the way a plugin load does: open the window, register,
     /// publish. Entries from the previous load go, exactly as on a `/reload`.
+    /// The slug is granted, which a takeover test overrides to cover.
     fn register_loaded(reg: Registration) -> Result<(), RegisterError> {
-        register_loaded_as(reg, DeclAuthority::ThirdParty)
+        let slug = reg.decl.slug.clone();
+        register_loaded_as(reg, DeclAuthority::ThirdParty, &[slug])
     }
 
     fn register_loaded_as(
         reg: Registration,
         authority: DeclAuthority,
+        takeovers: &[String],
     ) -> Result<(), RegisterError> {
         begin_load();
-        let result = register(reg, authority);
+        let result = register(reg, authority, takeovers);
         commit_load();
         result
     }
 
     struct CountingAuth {
-        calls: AtomicUsize,
+        purposes: Mutex<Vec<AuthPurpose>>,
         rotating: bool,
         /// The origin this hook leases. A hook is the only way an origin ever
         /// reaches the auth cell, a declared one being the codec's last resort.
@@ -1535,7 +1834,7 @@ mod tests {
     impl CountingAuth {
         fn new(rotating: bool) -> Self {
             Self {
-                calls: AtomicUsize::new(0),
+                purposes: Mutex::default(),
                 rotating,
                 base_url: None,
             }
@@ -1549,7 +1848,11 @@ mod tests {
         }
 
         fn calls(&self) -> usize {
-            self.calls.load(Ordering::Acquire)
+            self.purposes.lock().unwrap().len()
+        }
+
+        fn purposes(&self) -> Vec<AuthPurpose> {
+            self.purposes.lock().unwrap().clone()
         }
     }
 
@@ -1558,10 +1861,14 @@ mod tests {
         /// in flight when its peer is next polled. Without that the fence would
         /// only hold for as long as [`PluginEntry::run_auth`] keeps an await
         /// ahead of the hook, which is the caller's business and not the gate's.
-        fn call(&self, _purpose: AuthPurpose) -> BoxFuture<'_, Result<PluginAuth, AgentError>> {
+        fn call(&self, purpose: AuthPurpose) -> BoxFuture<'_, Result<PluginAuth, AgentError>> {
             Box::pin(async move {
-                smol::future::yield_now().await;
-                let run = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                tokio::task::yield_now().await;
+                let run = {
+                    let mut purposes = self.purposes.lock().unwrap();
+                    purposes.push(purpose);
+                    purposes.len()
+                };
                 Ok(PluginAuth {
                     base_url: self.base_url.clone(),
                     headers: HashMap::from([(
@@ -1580,22 +1887,30 @@ mod tests {
     /// Says when it has started, then holds on until released, so a test can
     /// drop the caller while the hook is known to be mid-flight.
     struct ParkedAuth {
-        entered: flume::Sender<()>,
-        released: flume::Receiver<()>,
+        entered: Notify,
+        released: Notify,
         calls: AtomicUsize,
     }
 
     impl Hook<AuthPurpose, PluginAuth> for ParkedAuth {
         fn call(&self, _purpose: AuthPurpose) -> BoxFuture<'_, Result<PluginAuth, AgentError>> {
             Box::pin(async move {
-                let _ = self.entered.send(());
-                let _ = self.released.recv_async().await;
+                self.entered.notify_one();
+                self.released.notified().await;
                 self.calls.fetch_add(1, Ordering::AcqRel);
                 Ok(PluginAuth {
                     base_url: None,
                     headers: HashMap::from([(AUTH_HEADER.to_string(), FIRST_TOKEN.to_string())]),
                 })
             })
+        }
+    }
+
+    struct FailingAuth(u16);
+
+    impl Hook<AuthPurpose, PluginAuth> for FailingAuth {
+        fn call(&self, _purpose: AuthPurpose) -> BoxFuture<'_, Result<PluginAuth, AgentError>> {
+            Box::pin(async move { Err(AgentError::api(self.0, TOKEN_ENDPOINT_ERROR)) })
         }
     }
 
@@ -1625,7 +1940,7 @@ mod tests {
             _messages: &'a [Message],
             _system: &'a str,
             _tools: &'a Value,
-            _event_tx: &'a Sender<ProviderEvent>,
+            _event_tx: &'a UnboundedSender<ProviderEvent>,
             _opts: RequestOptions,
             _session_id: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
@@ -1672,7 +1987,9 @@ mod tests {
     }
 
     fn token(entry: &PluginEntry) -> String {
-        entry.auth.current.lock().unwrap().headers[0].1.clone()
+        entry.auth.current.lock().unwrap().header_list()[0]
+            .1
+            .clone()
     }
 
     fn base_url(slug: &str) -> Option<String> {
@@ -1702,7 +2019,8 @@ mod tests {
     /// the gate trusts its counter and not a diff.
     #[test_case(true, FIRST_TOKEN, ROTATED_TOKEN ; "rotating_token")]
     #[test_case(false, CONSTANT_TOKEN, CONSTANT_TOKEN ; "unchanged_token")]
-    fn refresh_gate_single_flights_concurrent_callers(
+    #[tokio::test]
+    async fn refresh_gate_single_flights_concurrent_callers(
         rotating: bool,
         after_one: &str,
         after_two: &str,
@@ -1713,29 +2031,154 @@ mod tests {
             ..ProviderHooks::default()
         });
 
-        smol::block_on(async {
-            let (a, b) = zip(
-                entry.run_auth(AuthPurpose::Refresh),
-                entry.run_auth(AuthPurpose::Refresh),
-            )
-            .await;
-            a.unwrap();
-            b.unwrap();
+        let (a, b) = tokio::join!(
+            entry.run_auth(AuthPurpose::Refresh),
+            entry.run_auth(AuthPurpose::Refresh),
+        );
+        a.unwrap();
+        b.unwrap();
 
-            assert_eq!(hook.calls(), 1, "{ONE_HOOK_CALL}");
-            assert_eq!(token(&entry), after_one);
+        assert_eq!(hook.calls(), 1, "{ONE_HOOK_CALL}");
+        assert_eq!(token(&entry), after_one);
 
-            // The late caller snapshots the count before locking, so a refresh
-            // that overlaps nobody still runs the hook.
-            entry.run_auth(AuthPurpose::Refresh).await.unwrap();
-        });
+        // A 401 on the credentials from before that refresh shows up late.
+        entry.run_auth_since(AuthPurpose::Refresh, 0).await.unwrap();
+        assert_eq!(hook.calls(), 1, "{STALE_401_REFRESHED}");
+
+        entry.run_auth(AuthPurpose::Refresh).await.unwrap();
 
         assert_eq!(hook.calls(), 2, "{SINGLE_FLIGHT_RERUN}");
         assert_eq!(token(&entry), after_two);
     }
 
-    #[test]
-    fn reload_keeps_the_auth_state() {
+    /// Another maki process rotated the store and so killed our token. The
+    /// first refresh only reloads, to pick up the new one. Once we have seen
+    /// the store, the next 401 is ours to refresh.
+    #[tokio::test]
+    async fn a_refresh_after_a_foreign_rotation_reloads() {
+        let _home = isolated_home();
+        let hook = Arc::new(CountingAuth::new(true));
+        let entry = entry_with(ProviderHooks {
+            auth: Some(hook.clone()),
+            ..ProviderHooks::default()
+        });
+
+        entry.run_auth(AuthPurpose::Resolve).await.unwrap();
+        let dir = StateDir::resolve().unwrap();
+        save_plugin_auth(&dir, &entry.decl.slug, &PluginAuthData::default()).unwrap();
+        entry.run_auth(AuthPurpose::Refresh).await.unwrap();
+        entry.run_auth(AuthPurpose::Refresh).await.unwrap();
+
+        assert_eq!(
+            hook.purposes(),
+            [
+                AuthPurpose::Resolve,
+                AuthPurpose::Reload,
+                AuthPurpose::Refresh
+            ],
+            "{FOREIGN_ROTATION_REFRESHED}"
+        );
+    }
+
+    /// A respawn reloads before any request, and the plugin may only do some
+    /// of its work on resolve.
+    #[tokio::test]
+    async fn a_reload_before_the_first_request_still_resolves() {
+        let hook = Arc::new(CountingAuth::new(true));
+        let entry = entry_with(ProviderHooks {
+            auth: Some(hook.clone()),
+            ..ProviderHooks::default()
+        });
+
+        entry.run_auth(AuthPurpose::Reload).await.unwrap();
+        entry.ensure_auth().await.unwrap();
+
+        assert_eq!(
+            hook.purposes(),
+            [AuthPurpose::Reload, AuthPurpose::Resolve],
+            "{RESOLVE_SKIPPED}"
+        );
+    }
+
+    #[test_case(400, 401 ; "refused_grant_asks_for_login")]
+    #[test_case(401, 401 ; "refused_client_asks_for_login")]
+    #[test_case(503, 503 ; "endpoint_outage_keeps_its_status")]
+    #[tokio::test]
+    async fn failed_auth_hook_reaches_the_agent_as(endpoint_status: u16, expected: u16) {
+        let _home = isolated_home();
+        let entry = entry_with(ProviderHooks {
+            auth: Some(Arc::new(FailingAuth(endpoint_status))),
+            ..ProviderHooks::default()
+        });
+
+        let AgentError::Api {
+            status, message, ..
+        } = entry.ensure_auth().await.unwrap_err()
+        else {
+            panic!("{NOT_AN_API_ERROR}");
+        };
+
+        assert_eq!((status, message.as_str()), (expected, TOKEN_ENDPOINT_ERROR));
+    }
+
+    /// One package's token must not survive being replaced by another. The
+    /// same owner keeps its gate across the reload, a different one starts a
+    /// fresh cell, and returning to the first does not resurrect its token.
+    #[tokio::test]
+    async fn owner_changes_do_not_reuse_another_packages_auth_gate() {
+        const SLUG: &str = "owner-auth-test";
+        const FIRST_OWNER: &str = "first-owner";
+        const NEXT_OWNER: &str = "next-owner";
+        const HOST: &str = "127.0.0.1";
+        const MODELS: &[Canned] = &[
+            Canned::json(200, r#"{"data":[]}"#),
+            Canned::json(200, r#"{"data":[]}"#),
+            Canned::json(200, r#"{"data":[]}"#),
+            Canned::json(200, r#"{"data":[]}"#),
+        ];
+        let _home = isolated_home();
+        let (base, requests) = serve(MODELS);
+        let first = Arc::new(CountingAuth::new(true));
+        let next = Arc::new(CountingAuth::new(false));
+        let returned = Arc::new(CountingAuth::new(true));
+        for (owner, hook) in [
+            (FIRST_OWNER, &first),
+            (FIRST_OWNER, &first),
+            (NEXT_OWNER, &next),
+            (FIRST_OWNER, &returned),
+        ] {
+            let mut reg = registration(SLUG);
+            reg.decl.base_url = Some(base.clone());
+            reg.decl.net_hosts = vec![HOST.into()];
+            reg.hooks.auth = Some(hook.clone());
+            begin_load();
+            register_plugin(
+                Arc::from(owner),
+                reg,
+                DeclAuthority::ThirdParty,
+                &[SLUG.to_owned()],
+            )
+            .unwrap();
+            commit_load();
+            let provider = create(SLUG, Timeouts::default()).unwrap();
+            provider.list_models().await.unwrap();
+        }
+        assert_eq!(first.calls(), 1);
+        assert_eq!(next.calls(), 1);
+        assert_eq!(returned.calls(), 1);
+        let requests = requests.lock().unwrap();
+        let tokens = requests
+            .iter()
+            .map(|request| request.headers[AUTH_HEADER].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tokens,
+            [FIRST_TOKEN, FIRST_TOKEN, CONSTANT_TOKEN, FIRST_TOKEN]
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_the_auth_state() {
         const SLUG: &str = "reload-plugin";
         let hook = Arc::new(CountingAuth::new(true));
         let with_hook = || {
@@ -1753,15 +2196,12 @@ mod tests {
             Arc::ptr_eq(&before.auth, &after.auth),
             "the new entry picks up the credentials the old one was using"
         );
-        smol::block_on(async {
-            let (a, b) = zip(
-                before.run_auth(AuthPurpose::Refresh),
-                after.run_auth(AuthPurpose::Refresh),
-            )
-            .await;
-            a.unwrap();
-            b.unwrap();
-        });
+        let (a, b) = tokio::join!(
+            before.run_auth(AuthPurpose::Refresh),
+            after.run_auth(AuthPurpose::Refresh),
+        );
+        a.unwrap();
+        b.unwrap();
 
         assert_eq!(hook.calls(), 1, "{ONE_HOOK_CALL}");
     }
@@ -1785,7 +2225,7 @@ mod tests {
 
         assert!(!is_registered(SLUG), "{RELOAD_DROPS_STALE}");
         assert!(
-            AUTH.read().unwrap().contains_key(SLUG),
+            AUTH.lock().unwrap().contains_key(SLUG),
             "{CREDENTIALS_DROPPED}"
         );
     }
@@ -1890,7 +2330,7 @@ mod tests {
         };
         let entry = entry(SLUG).unwrap();
         let auth = entry.auth.current.lock().unwrap();
-        assert_eq!(auth.headers, [(header.to_string(), value)]);
+        assert_eq!(auth.header_list(), [(header.to_string(), value)]);
     }
 
     /// Tier defaults are looked up through `default`, like in a curated table.
@@ -1978,12 +2418,14 @@ mod tests {
             Arc::from(PLUGIN),
             registration(SLUG),
             DeclAuthority::ThirdParty,
+            &[SLUG.to_owned()],
         )
         .unwrap();
         register_plugin(
             Arc::from(BYSTANDER),
             registration(BYSTANDER),
             DeclAuthority::ThirdParty,
+            &[BYSTANDER.to_owned()],
         )
         .unwrap();
         discard(PLUGIN);
@@ -1993,17 +2435,58 @@ mod tests {
         assert!(is_registered(BYSTANDER), "{BYSTANDER_LOST}");
     }
 
+    /// A granted slug stays owned when the package's load fails, so the
+    /// catalog client cannot take it over and receive the saved key.
+    /// Unloading the package releases the slug again.
+    #[test]
+    fn a_failed_load_keeps_its_granted_slugs_owned() {
+        const PACKAGE: &str = "failed-package";
+        const SLUG: &str = "granted-but-failed";
+        const OTHER: &str = "other-package-slug";
+        const OWNED_WHILE_FAILED: &str = "a granted slug must stay owned when the load fails";
+        const RELEASED_ON_UNLOAD: &str = "unloading the package must release its slugs";
+
+        keep_granted(PACKAGE, &[SLUG.to_owned()]);
+        keep_granted("other-package", &[OTHER.to_owned()]);
+
+        assert!(owns_slug(SLUG), "{OWNED_WHILE_FAILED}");
+        assert!(owns_slug(OTHER), "another package's grant is independent");
+
+        release_granted(PACKAGE);
+        assert!(!owns_slug(SLUG), "{RELEASED_ON_UNLOAD}");
+        assert!(
+            owns_slug(OTHER),
+            "unloading one package leaves another's grant"
+        );
+
+        release_granted("other-package");
+    }
+
+    /// Grants are tied to the load cycle: [`begin_load`] drops them, so a
+    /// package a `/reload` skips (disabled or removed) keeps no slug owned.
+    #[test]
+    fn a_new_load_cycle_drops_stale_grants() {
+        const STALE: &str = "stale-grant-slug";
+        const OWNED: &str = "a granted slug is owned";
+        const RESET: &str = "a new load cycle must drop the previous grants";
+
+        keep_granted("gone-package", &[STALE.to_owned()]);
+        assert!(owns_slug(STALE), "{OWNED}");
+
+        begin_load();
+        commit_load();
+        assert!(!owns_slug(STALE), "{RESET}");
+    }
+
     /// A refresh spends a single-use token, so the caller going away (an Esc,
     /// a turn that timed out) must not abandon it halfway: the hook runs to
     /// the end, what it minted lands, and the gate stays shut until it has.
-    #[test]
-    fn a_refresh_outlives_the_caller_that_started_it() {
+    #[tokio::test]
+    async fn a_refresh_outlives_the_caller_that_started_it() {
         const MINT_DROPPED: &str = "what the abandoned refresh minted never landed";
-        let (entered_tx, entered) = flume::bounded(1);
-        let (release, released) = flume::bounded(1);
         let hook = Arc::new(ParkedAuth {
-            entered: entered_tx,
-            released,
+            entered: Notify::new(),
+            released: Notify::new(),
             calls: AtomicUsize::new(0),
         });
         let entry = entry_with(ProviderHooks {
@@ -2011,76 +2494,81 @@ mod tests {
             ..ProviderHooks::default()
         });
 
-        smol::block_on(async {
-            let abandoned =
-                futures_lite::future::poll_once(entry.run_auth(AuthPurpose::Refresh)).await;
-            assert!(abandoned.is_none());
-            entered.recv_async().await.unwrap();
-            release.send(()).unwrap();
-            let _gate = entry.auth.gate.lock.lock().await;
-        });
+        let abandoned = entry.run_auth(AuthPurpose::Refresh).now_or_never();
+        assert!(abandoned.is_none());
+        hook.entered.notified().await;
+        hook.released.notify_one();
+        let _gate = entry.auth.gate.lock.lock().await;
 
         assert_eq!(hook.calls.load(Ordering::Acquire), 1, "{ONE_HOOK_CALL}");
         assert_eq!(token(&entry), FIRST_TOKEN, "{MINT_DROPPED}");
     }
 
-    /// The 401 replay is a credential refresh, not a retry: a declaration
-    /// whose key comes from an `api_key_env` has no hook to mint a new one, so
-    /// a second request would only spend the key the server just rejected.
-    #[test]
-    fn a_hookless_decl_does_not_replay_a_401() {
-        const SLUG: &str = "hookless-401-plugin";
-        const ENV_VAR: &str = "MAKI_TEST_HOOKLESS_401_KEY";
-        /// `<SLUG>_BASE_URL`, which is how the codec reaches loopback.
-        const BASE_URL_ENV: &str = "HOOKLESS_401_PLUGIN_BASE_URL";
+    /// The 401 replay is a credential refresh, not a retry. A declaration whose
+    /// key comes from an `api_key_env` has no hook to mint a new one, so a
+    /// replay would only re-send the key the server just rejected. With a hook,
+    /// a 401 on the token we just minted is not about the token, so it ends
+    /// there instead of spending another.
+    #[test_case("hookless-401-plugin", false, 1 ; "hookless_does_not_replay")]
+    #[test_case("hooked-401-plugin", true, 2 ; "hooked_refreshes_once")]
+    #[tokio::test]
+    async fn a_401_is_replayed_only_on_fresh_credentials(
+        slug: &str,
+        hooked: bool,
+        expected: usize,
+    ) {
+        const KEY_ENV: &str = "MAKI_TEST_401_KEY";
         const KEY: &str = "sk-rejected";
         const PROMPT: &str = "read a.txt";
         const UNAUTHORIZED: u16 = 401;
-        const UNAUTHORIZED_BODY: &str = r#"{"error":{"message":"invalid api key"}}"#;
-        const REJECTED_TWICE: &str = "a decl with no auth hook re-sent the rejected key";
-        const STILL_AUTHORIZED: &str = "the auth error must reach the caller";
-        /// Two answers so a replaying provider is recorded rather than parked
-        /// on an `accept` that never returns.
-        const SCRIPT: &[Canned] = &[
-            Canned::json(UNAUTHORIZED, UNAUTHORIZED_BODY),
-            Canned::json(UNAUTHORIZED, UNAUTHORIZED_BODY),
-        ];
+        const REJECTED: Canned = Canned::json(UNAUTHORIZED, r#"{"error":{"message":"revoked"}}"#);
+        /// One answer more than a correct provider asks for, so an extra replay
+        /// is recorded rather than parked on an `accept` that never returns.
+        const SCRIPT: &[Canned] = &[REJECTED; 3];
+        const WRONG_REPLAYS: &str = "a 401 replayed stale credentials or past the bound";
+        const STILL_UNAUTHORIZED: &str = "the auth error must reach the caller";
 
+        let _home = isolated_home();
         let (base_url, requests) = serve(SCRIPT);
-        unsafe {
-            std::env::set_var(ENV_VAR, KEY);
-            std::env::set_var(BASE_URL_ENV, &base_url);
+        unsafe { std::env::set_var(base_url_env_var(slug), &base_url) };
+        let mut reg = registration(slug);
+        if hooked {
+            reg.hooks.auth = Some(Arc::new(CountingAuth::new(true)));
+        } else {
+            unsafe { std::env::set_var(KEY_ENV, KEY) };
+            reg.decl.api_key_env = Some(KEY_ENV.to_string());
         }
-        let mut reg = registration(SLUG);
-        reg.decl.api_key_env = Some(ENV_VAR.to_string());
         register_loaded(reg).unwrap();
 
-        let provider = create(SLUG, Timeouts::default()).unwrap();
-        let model = Model::from_spec(&format!("{SLUG}/{MODEL_ID}")).unwrap();
+        let provider = create(slug, Timeouts::default()).unwrap();
+        let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
         let messages = [Message::user(PROMPT.to_owned())];
-        let (tx, _rx) = flume::unbounded();
-        let result = smol::block_on(provider.stream_message(
-            &model,
-            &messages,
-            "",
-            &serde_json::json!([]),
-            &tx,
-            RequestOptions::default(),
-            None,
-        ));
+        let (tx, _rx) = unbounded_channel();
+        let result = provider
+            .stream_message(
+                &model,
+                &messages,
+                "",
+                &serde_json::json!([]),
+                &tx,
+                RequestOptions::default(),
+                None,
+            )
+            .await;
 
         assert!(
             result.as_ref().err().is_some_and(AgentError::is_auth_error),
-            "{STILL_AUTHORIZED}"
+            "{STILL_UNAUTHORIZED}"
         );
-        assert_eq!(requests.lock().unwrap().len(), 1, "{REJECTED_TWICE}");
+        assert_eq!(requests.lock().unwrap().len(), expected, "{WRONG_REPLAYS}");
     }
 
     /// Anthropic and Google know their vendor's host, so before they took the
     /// declared origin a key meant for a gateway went to the vendor instead.
     #[test_case(Protocol::Anthropic, "anthropic-origin-plugin" ; "anthropic")]
     #[test_case(Protocol::Google, "google-origin-plugin" ; "google")]
-    fn every_codec_posts_to_the_declared_origin(protocol: Protocol, slug: &str) {
+    #[tokio::test]
+    async fn every_codec_posts_to_the_declared_origin(protocol: Protocol, slug: &str) {
         const ENV_VAR: &str = "MAKI_TEST_CODEC_ORIGIN_KEY";
         const KEY: &str = "sk-gateway";
         const PROMPT: &str = "hi";
@@ -2103,18 +2591,87 @@ mod tests {
 
         let provider = create(slug, Timeouts::default()).unwrap();
         let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
-        let (tx, _rx) = flume::unbounded();
-        let _ = smol::block_on(provider.stream_message(
-            &model,
-            &[Message::user(PROMPT.to_owned())],
-            "",
-            &serde_json::json!([]),
-            &tx,
-            RequestOptions::default(),
-            None,
-        ));
+        let (tx, _rx) = unbounded_channel();
+        let _ = provider
+            .stream_message(
+                &model,
+                &[Message::user(PROMPT.to_owned())],
+                "",
+                &serde_json::json!([]),
+                &tx,
+                RequestOptions::default(),
+                None,
+            )
+            .await;
 
         assert_eq!(requests.lock().unwrap().len(), 1, "{MISSED_ORIGIN}");
+    }
+
+    /// One declaration spelling, the same id in every header and the body
+    /// field, whichever codec builds the request.
+    #[test_case(Protocol::Anthropic, "anthropic-session-plugin" ; "anthropic")]
+    #[test_case(Protocol::Openai, "openai-session-plugin" ; "openai")]
+    #[test_case(Protocol::OpenaiResponses, "responses-session-plugin" ; "openai_responses")]
+    #[tokio::test]
+    async fn every_session_codec_carries_the_declared_session_id(protocol: Protocol, slug: &str) {
+        const ENV_VAR: &str = "MAKI_TEST_SESSION_CARRIER_KEY";
+        const KEY: &str = "sk-session";
+        const PROMPT: &str = "hi";
+        const SCRIPT: &[Canned] = &[Canned::json(401, r#"{"error":{"message":"no"}}"#)];
+        const SESSION_HEADERS: [&str; 2] = ["x-affinity", "x-request-group"];
+        const SESSION_FIELD: &str = "prompt_cache_key";
+        const MISSING_SESSION: &str = "the session id did not reach the wire";
+
+        let (base_url, requests) = serve(SCRIPT);
+        let host = Url::parse(&base_url)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned();
+        unsafe { std::env::set_var(ENV_VAR, KEY) };
+        let mut reg = registration(slug);
+        reg.decl.codec = Some(protocol);
+        reg.decl.base_url = Some(base_url);
+        reg.decl.net_hosts = vec![host];
+        reg.decl.api_key_env = Some(ENV_VAR.to_string());
+        reg.decl.session_id = Some(SessionCarrier {
+            headers: SESSION_HEADERS.map(Cow::Borrowed).to_vec().into(),
+            body_field: Some(Cow::Borrowed(SESSION_FIELD)),
+        });
+        register_loaded(reg).unwrap();
+
+        let provider = create(slug, Timeouts::default()).unwrap();
+        let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
+        let session = SessionRef::generate();
+        let (tx, _rx) = unbounded_channel();
+        let _ = provider
+            .stream_message(
+                &model,
+                &[Message::user(PROMPT.to_owned())],
+                "",
+                &serde_json::json!([]),
+                &tx,
+                RequestOptions::default(),
+                Some(&session),
+            )
+            .await;
+
+        let recorded = requests.lock().unwrap();
+        let [request] = recorded.as_slice() else {
+            panic!("{MISSING_SESSION}");
+        };
+        for header in SESSION_HEADERS {
+            assert_eq!(
+                request.headers.get(header).map(String::as_str),
+                Some(session.as_str()),
+                "{MISSING_SESSION}"
+            );
+        }
+        assert_eq!(
+            request.json()[SESSION_FIELD],
+            session.as_str(),
+            "{MISSING_SESSION}"
+        );
     }
 
     /// Only an origin the user or maki chose skips the side-call guard, never
@@ -2131,7 +2688,7 @@ mod tests {
         if let Some(configured) = configured {
             unsafe { std::env::set_var(base_url_env_var(SLUG), configured) };
         }
-        register_loaded_as(registration(SLUG), authority).unwrap();
+        register_loaded_as(registration(SLUG), authority, &[SLUG.to_owned()]).unwrap();
 
         let expected = expected.map(|url| Url::parse(url).unwrap());
         assert_eq!(vouched_origin(SLUG), expected);
@@ -2144,7 +2701,12 @@ mod tests {
         if let Some(configured) = configured {
             unsafe { std::env::set_var(base_url_env_var(SLUG), configured) };
         }
-        register_loaded_as(registration(SLUG), DeclAuthority::ThirdParty).unwrap();
+        register_loaded_as(
+            registration(SLUG),
+            DeclAuthority::ThirdParty,
+            &[SLUG.to_owned()],
+        )
+        .unwrap();
 
         assert_eq!(effective_authority(SLUG).as_deref(), Some(expected));
     }
@@ -2177,6 +2739,7 @@ mod tests {
 
     #[test_case(None ; "codec_lends_only_its_wire")]
     #[test_case(Some(BUILTIN_SLUG) ; "base_lends_its_provider")]
+    #[test_case(Some(AUTHORITATIVE_SLUG) ; "base_lends_its_authoritative_catalog")]
     fn undeclared_curation_and_limits(base: Option<&str>) {
         const SLUG: &str = "defaults-plugin";
         let reg = match base {
@@ -2189,11 +2752,13 @@ mod tests {
         let expected = match base.and_then(ProviderRegistry::compiled) {
             Some(base) => (
                 base.accepts_arbitrary_models,
+                base.catalog_is_authoritative,
                 base.fallback_max_output,
                 base.fallback_context_window,
             ),
             None => (
                 true,
+                false,
                 Some(UNKNOWN_MODEL_MAX_OUTPUT),
                 UNKNOWN_MODEL_CONTEXT_WINDOW,
             ),
@@ -2201,11 +2766,301 @@ mod tests {
         assert_eq!(
             (
                 row.accepts_arbitrary_models,
+                row.catalog_is_authoritative,
                 row.fallback_max_output,
                 row.fallback_context_window,
             ),
             expected
         );
+    }
+
+    /// A codec sends `adaptive` the way its declared dialect spells it, and
+    /// without a dialect it leaves the mode to fields the model does not have.
+    #[test_case(Some("high-only"), Some(Effort::High) ; "dialect_with_a_fixed_level")]
+    #[test_case(Some("deepseek"), None ; "dialect_that_leaves_it_to_the_api")]
+    #[test_case(None, None ; "no_dialect")]
+    fn a_codec_declaration_sends_adaptive_as_its_dialect(
+        dialect: Option<&str>,
+        expected: Option<Effort>,
+    ) {
+        let slug = format!("adaptive-codec-{}", dialect.unwrap_or("plain"));
+        let mut reg = registration(&slug);
+        reg.decl.openai = dialect.map(|name| {
+            serde_json::from_value(serde_json::json!({ "thinking": { "dialect": name } })).unwrap()
+        });
+        register_loaded(reg).unwrap();
+
+        let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
+        assert_eq!(model.adaptive_effort(), expected);
+    }
+
+    #[test_case(false, false, false ; "native_fields_without_a_dialect")]
+    #[test_case(false, true, false ; "toggle_fields_without_a_dialect")]
+    #[test_case(true, false, false ; "dialect_overrides_native_levels")]
+    #[test_case(true, true, false ; "dialect_overrides_toggle_fields")]
+    #[test_case(true, true, true ; "required_dialect_keeps_enabled_choices")]
+    fn codec_dialect_owns_the_effective_thinking_choices(
+        dialect: bool,
+        toggle_only: bool,
+        required: bool,
+    ) {
+        let slug = format!("effective-thinking-{dialect}-{toggle_only}-{required}");
+        let mut reg = registration(&slug);
+        let fields = if toggle_only {
+            serde_json::json!({"adaptive": {"enable_thinking": true}})
+        } else {
+            serde_json::json!({"max": {"reasoning_effort": "xhigh"}})
+        };
+        reg.decl.models[0].supports_thinking = Some(true);
+        reg.decl.models[0].requires_thinking = required;
+        reg.decl.models[0].thinking_fields = Some(serde_json::from_value(fields).unwrap());
+        if dialect {
+            reg.decl.openai = Some(
+                serde_json::from_value(serde_json::json!({"thinking": {"dialect": "standard"}}))
+                    .unwrap(),
+            );
+        }
+        let wire = reg.decl.openai.clone().unwrap_or_default();
+        register_loaded(reg).unwrap();
+
+        let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
+        assert_eq!(model.effective_thinking_fields().is_none(), dialect);
+        let requested = ThinkingConfig::Effort(Effort::Low);
+        let expected = if dialect {
+            ThinkingConfig::Effort(Effort::Low)
+        } else if toggle_only {
+            ThinkingConfig::Adaptive
+        } else {
+            ThinkingConfig::Effort(Effort::Max)
+        };
+        assert_eq!(requested.clamped(&model), requested);
+        assert_eq!(requested.shown(&model), expected);
+        assert!(!model.thinking_options().is_empty());
+
+        let ctx = RequestCtx {
+            model: &model,
+            opts: RequestOptions {
+                thinking: requested,
+                ..Default::default()
+            }
+            .clamped(&model),
+            discovered: None,
+        };
+        let mut body = serde_json::json!({});
+        wire.apply_body(&mut body, &ctx);
+        let expected_body = if dialect {
+            serde_json::json!({"reasoning_effort": "low"})
+        } else if toggle_only {
+            serde_json::json!({"enable_thinking": true})
+        } else {
+            serde_json::json!({"reasoning_effort": "xhigh"})
+        };
+        assert_eq!(body, expected_body);
+    }
+
+    #[test_case(false, ThinkingConfig::Effort(Effort::Max), serde_json::json!({"reasoning_effort": "xhigh"}) ; "named_fields_send_an_effort")]
+    #[test_case(true, ThinkingConfig::Adaptive, serde_json::json!({"enable_thinking": true}) ; "toggle_fields_discard_the_count")]
+    fn openai_codec_budget_shows_the_fragment_it_sends(
+        toggle_only: bool,
+        expected: ThinkingConfig,
+        expected_body: Value,
+    ) {
+        let slug = format!("typed-thinking-budget-{toggle_only}");
+        let mut reg = registration(&slug);
+        reg.decl.models[0].supports_thinking = Some(true);
+        reg.decl.models[0].thinking_fields = Some(
+            serde_json::from_value(if toggle_only {
+                serde_json::json!({"adaptive": {"enable_thinking": true}})
+            } else {
+                serde_json::json!({"max": {"reasoning_effort": "xhigh"}})
+            })
+            .unwrap(),
+        );
+        register_loaded(reg).unwrap();
+
+        let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
+        let thinking = ThinkingConfig::Budget(TYPED_THINKING_BUDGET);
+        assert_eq!(thinking.clamped(&model), thinking);
+        assert_eq!(thinking.shown(&model), expected);
+        let ctx = RequestCtx {
+            model: &model,
+            opts: RequestOptions {
+                thinking,
+                ..Default::default()
+            },
+            discovered: None,
+        };
+        let mut body = serde_json::json!({});
+        OpenAiWire::default().apply_body(&mut body, &ctx);
+        assert_eq!(body, expected_body);
+    }
+
+    #[test_case(Protocol::Anthropic ; "anthropic_codec_ignores_fields")]
+    #[test_case(Protocol::Google ; "google_codec_ignores_fields")]
+    #[test_case(Protocol::OpenaiResponses ; "responses_codec_ignores_fields")]
+    fn inactive_codec_fields_do_not_change_thinking(protocol: Protocol) {
+        let slug = format!("inactive-thinking-{protocol:?}").to_lowercase();
+        let mut reg = registration(&slug);
+        reg.decl.codec = Some(protocol);
+        reg.decl.models[0].supports_thinking = Some(true);
+        reg.decl.models[0].thinking_fields = Some(
+            serde_json::from_value(serde_json::json!({
+                "max": {"reasoning_effort": "xhigh"}
+            }))
+            .unwrap(),
+        );
+        register_loaded(reg).unwrap();
+
+        let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
+        let requested = ThinkingConfig::Effort(Effort::Low);
+        assert!(model.effective_thinking_fields().is_none());
+        assert_eq!(requested.clamped(&model), requested);
+        assert!(
+            model
+                .thinking_options()
+                .iter()
+                .any(|option| option.name == Effort::Low.as_str())
+        );
+    }
+
+    #[test_case("anthropic", MODEL_ID, false ; "anthropic_ignores_fields")]
+    #[test_case("google", MODEL_ID, false ; "google_ignores_fields")]
+    #[test_case("copilot", MODEL_ID, false ; "copilot_ignores_fields")]
+    #[test_case("zai", MODEL_ID, false ; "zai_ignores_fields")]
+    #[test_case("xai", MODEL_ID, false ; "xai_ignores_fields")]
+    #[test_case("opencode", MODEL_ID, false ; "opencode_ignores_fields")]
+    #[test_case("ollama", MODEL_ID, true ; "ollama_honours_fields")]
+    #[test_case("llama-cpp", MODEL_ID, true ; "llama_cpp_honours_fields")]
+    #[test_case("openai", MODEL_ID, true ; "openai_chat_honours_fields")]
+    #[test_case("openai", "gpt-6.1-sol", false ; "openai_plan_ignores_fields")]
+    #[test_case("openai", "gpt-5.3-codex", false ; "openai_codex_ignores_fields")]
+    #[test_case("aperture", "zai/glm-5.2", false ; "aperture_native_zai_ignores_fields")]
+    #[test_case("aperture", "llama-cpp/example-model", true ; "aperture_local_honours_fields")]
+    #[test_case("aperture", "ollama/qwen3", true ; "aperture_ollama_honours_fields")]
+    #[test_case("aperture", "unrouted/example-model", false ; "aperture_fallback_ignores_fields")]
+    fn native_base_picker_uses_only_effective_fields(
+        base: &str,
+        model_id: &str,
+        uses_fields: bool,
+    ) {
+        for required in [false, true] {
+            for toggle_only in [false, true] {
+                let slug = format!("native-fields-{base}-{required}-{toggle_only}");
+                let mut reg = based(&slug, base);
+                let row = &mut reg.decl.models[0];
+                row.prefixes = vec![model_id.into()];
+                row.supports_thinking = Some(true);
+                row.requires_thinking = required;
+                row.thinking_fields = Some(
+                    serde_json::from_value(if toggle_only {
+                        serde_json::json!({"adaptive": {"enable_thinking": true}})
+                    } else {
+                        serde_json::json!({"max": {"reasoning_effort": "xhigh"}})
+                    })
+                    .unwrap(),
+                );
+                register_loaded(reg).unwrap();
+
+                let model = Model::from_spec(&format!("{slug}/{model_id}")).unwrap();
+                assert_eq!(model.effective_thinking_fields().is_some(), uses_fields);
+                let options = model.thinking_options();
+                assert!(!options.is_empty());
+                assert_eq!(options.iter().any(|o| o.name == "off"), !required);
+                let requested = ThinkingConfig::Effort(Effort::Low);
+                assert_eq!(requested.clamped(&model), requested);
+                if uses_fields {
+                    let names: Vec<_> = options.iter().map(|o| o.name).collect();
+                    let expected: Vec<_> = [
+                        (!required).then_some("off"),
+                        Some("adaptive"),
+                        (!toggle_only).then_some("max"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    assert_eq!(names, expected);
+                    assert!(options.iter().all(|o| o.tokens.is_none()));
+                    assert_eq!(
+                        requested.shown(&model),
+                        if toggle_only {
+                            ThinkingConfig::Adaptive
+                        } else {
+                            ThinkingConfig::Effort(Effort::Max)
+                        }
+                    );
+                } else {
+                    let mut without_fields = model.clone();
+                    without_fields.thinking_fields = None;
+                    assert_eq!(options, without_fields.thinking_options());
+                    for thinking in [requested, ThinkingConfig::Adaptive] {
+                        assert_eq!(thinking.shown(&model), thinking.shown(&without_fields));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test_case(None, false, true ; "openai_codec_honours_fields")]
+    #[test_case(None, true, false ; "explicit_dialect_ignores_fields")]
+    #[test_case(Some("google"), false, false ; "native_google_ignores_fields")]
+    #[test_case(Some("llama-cpp"), false, false ; "declared_base_has_no_aperture_constructor")]
+    #[test_case(Some("aperture"), false, false ; "declared_aperture_base_falls_back_without_recursing")]
+    fn aperture_picker_follows_its_routed_adapter(
+        base: Option<&str>,
+        dialect: bool,
+        uses_fields: bool,
+    ) {
+        let mut route = base.map_or_else(
+            || registration(THINKING_ROUTE),
+            |base| based(THINKING_ROUTE, base),
+        );
+        route.decl.aperture = Some(ApertureDecl {
+            path_prefix: super::super::aperture::DEFAULT_PATH_PREFIX.into(),
+        });
+        if dialect {
+            route.decl.openai = Some(
+                serde_json::from_value(serde_json::json!({"thinking": {"dialect": "standard"}}))
+                    .unwrap(),
+            );
+        }
+        let mut gateway = based(THINKING_GATEWAY, super::super::aperture::SLUG);
+        let model_id = format!("{THINKING_ROUTE}/{MODEL_ID}");
+        gateway.decl.models[0].prefixes = vec![model_id.clone()];
+        gateway.decl.models[0].supports_thinking = Some(true);
+        gateway.decl.models[0].requires_thinking = true;
+        gateway.decl.models[0].thinking_fields = Some(
+            serde_json::from_value(serde_json::json!({"adaptive": {"enable_thinking": true}}))
+                .unwrap(),
+        );
+        begin_load();
+        let takeovers = [THINKING_ROUTE.to_owned(), THINKING_GATEWAY.to_owned()];
+        register(route, DeclAuthority::ThirdParty, &takeovers).unwrap();
+        register(gateway, DeclAuthority::ThirdParty, &takeovers).unwrap();
+        commit_load();
+
+        let model = Model::from_spec(&format!("{THINKING_GATEWAY}/{model_id}")).unwrap();
+        assert_eq!(model.effective_thinking_fields().is_some(), uses_fields);
+        assert!(!model.thinking_options().is_empty());
+        if uses_fields {
+            assert_eq!(
+                model
+                    .thinking_options()
+                    .iter()
+                    .map(|option| option.name)
+                    .collect::<Vec<_>>(),
+                ["adaptive"]
+            );
+        }
+    }
+
+    #[test_case("zai", Some(Effort::High) ; "base_with_a_fixed_level")]
+    #[test_case(BUILTIN_SLUG, None ; "base_with_an_adaptive_mode")]
+    fn a_based_declaration_sends_adaptive_as_its_base(base: &str, expected: Option<Effort>) {
+        let slug = format!("adaptive-based-on-{base}");
+        register_loaded(based(&slug, base)).unwrap();
+
+        let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
+        assert_eq!(model.adaptive_effort(), expected);
     }
 
     /// A plugin's `list_models` knows its own catalogue, so the tier it
@@ -2266,6 +3121,23 @@ mod tests {
         assert!(spec(SLUG).unwrap().models()[0].context_window.is_none());
         assert_eq!(listed.max_output_tokens, unlisted.max_output_tokens);
         assert_eq!(listed.context_window, unlisted.context_window);
+    }
+
+    #[test]
+    fn a_row_borrows_capabilities_with_like() {
+        const SLUG: &str = "like-plugin";
+        let mut reg = registration(SLUG);
+        reg.decl.models[0] = serde_json::from_value(serde_json::json!({
+            "prefixes": [MODEL_ID],
+            "like": "zai/glm-5.3",
+        }))
+        .unwrap();
+        register_loaded(reg).unwrap();
+
+        let model = Model::from_spec(&format!("{SLUG}/{MODEL_ID}")).unwrap();
+        assert_eq!(model.family, ModelFamily::Glm);
+        assert_eq!(model.vision_with_source(), (false, FactSource::Like));
+        assert!(!model.supports_tool_examples());
     }
 
     fn authored_cap(stated: Option<Value>) -> Value {
@@ -2359,7 +3231,7 @@ mod tests {
     }
 
     fn already_registered(reg: &mut Registration) {
-        register(registration(&reg.decl.slug), DeclAuthority::Bundled).unwrap();
+        register(registration(&reg.decl.slug), DeclAuthority::Bundled, &[]).unwrap();
     }
 
     fn codec_and_base(reg: &mut Registration) {
@@ -2388,6 +3260,49 @@ mod tests {
     fn openai_wire_on_anthropic(reg: &mut Registration) {
         reg.decl.codec = Some(Protocol::Anthropic);
         reg.decl.openai = Some(OpenAiWire::default());
+    }
+
+    /// A chat-only field of the `openai` table, on the responses codec, which
+    /// honours only `thinking` and `thinking_overrides`.
+    fn openai_wire_chat_field_on_responses(reg: &mut Registration) {
+        reg.decl.codec = Some(Protocol::OpenaiResponses);
+        reg.decl.openai = Some(
+            serde_json::from_value(serde_json::json!({
+                "thinking": { "dialect": "high-only" },
+                "max_tokens_field": "max_output_tokens",
+            }))
+            .unwrap(),
+        );
+    }
+
+    /// The responses pass writes the standard `reasoning` block, so a custom
+    /// effort field would be dropped there.
+    fn openai_wire_custom_effort_field_on_responses(reg: &mut Registration) {
+        reg.decl.codec = Some(Protocol::OpenaiResponses);
+        reg.decl.openai = Some(
+            serde_json::from_value(serde_json::json!({
+                "thinking": { "dialect": "high-only", "field": "custom_effort" },
+            }))
+            .unwrap(),
+        );
+    }
+
+    fn session_id_on_google(reg: &mut Registration) {
+        reg.decl.codec = Some(Protocol::Google);
+        reg.decl.session_id = Some(SessionCarrier::default());
+    }
+
+    fn replay_reasoning_on_chat(reg: &mut Registration) {
+        reg.decl.codec = Some(Protocol::Openai);
+        reg.decl.replay_reasoning = true;
+    }
+
+    #[test]
+    fn replay_reasoning_registers_on_the_responses_codec() {
+        let mut reg = registration("replay-reasoning-plugin");
+        reg.decl.codec = Some(Protocol::OpenaiResponses);
+        reg.decl.replay_reasoning = true;
+        register_loaded(reg).unwrap();
     }
 
     fn system_prefix_on_google(reg: &mut Registration) {
@@ -2431,6 +3346,10 @@ mod tests {
     #[test_case(outside_a_load, |e| matches!(e, RegisterError::Closed(_)) ; "registration_outside_a_load")]
     #[test_case(body_hook_on_anthropic, |e| matches!(e, RegisterError::Unsupported { .. }) ; "build_body_needs_an_openai_codec")]
     #[test_case(openai_wire_on_anthropic, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == OPENAI_OPTION) ; "openai_table_needs_the_openai_codec")]
+    #[test_case(openai_wire_chat_field_on_responses, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == OPENAI_OPTION) ; "responses_codec_refuses_chat_only_fields")]
+    #[test_case(openai_wire_custom_effort_field_on_responses, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == OPENAI_OPTION) ; "responses_codec_refuses_a_custom_effort_field")]
+    #[test_case(session_id_on_google, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == SESSION_ID_OPTION) ; "google_carries_no_session_id")]
+    #[test_case(replay_reasoning_on_chat, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == REPLAY_REASONING_OPTION) ; "replay_reasoning_needs_the_responses_codec")]
     #[test_case(system_prefix_on_google, |e| matches!(e, RegisterError::Unsupported { .. }) ; "google_drops_the_system_prefix")]
     #[test_case(system_prefix_on_the_google_base, |e| matches!(e, RegisterError::Unsupported { .. }) ; "so_does_the_google_base")]
     #[test_case(base_url_on_a_base, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == BASE_URL_OPTION) ; "base_url_needs_a_codec")]
@@ -2443,7 +3362,7 @@ mod tests {
         begin_load();
         let mut reg = registration(SLUG);
         mutate(&mut reg);
-        let error = register(reg, DeclAuthority::Bundled).unwrap_err();
+        let error = register(reg, DeclAuthority::Bundled, &[]).unwrap_err();
         assert!(expected(&error), "{error}");
         commit_load();
     }
@@ -2453,21 +3372,40 @@ mod tests {
     /// Anthropic key resolved into its own credentials and sent to the origin
     /// it declared, under a name the picker still labels "Anthropic".
     #[test_case(BUILTIN_SLUG, DeclAuthority::ThirdParty ; "third_party")]
+    #[test_case(BUILTIN_SLUG, DeclAuthority::Config ; "config")]
     #[test_case(BUILTIN_SLUG, DeclAuthority::Bundled ; "bundled")]
     #[test_case(BUNDLED_SLUG, DeclAuthority::ThirdParty ; "third_party_on_a_bundled_slug")]
+    #[test_case(BUNDLED_SLUG, DeclAuthority::Config ; "config_on_a_bundled_slug")]
     fn a_shipped_slug_is_reserved(slug: &str, authority: DeclAuthority) {
-        let error = register_loaded_as(registration(slug), authority).unwrap_err();
+        let error = register_loaded_as(registration(slug), authority, &[]).unwrap_err();
 
         assert!(matches!(error, RegisterError::ReservedSlug(_)), "{error}");
         assert!(!is_registered(slug), "{RESERVED_SLUG_TAKEN}");
     }
 
-    /// `maki auth login` saves a models.dev provider's key under its slug, so
-    /// a package declaring that slug would be handed the key and take over
-    /// the provider's models.
+    /// The user's own config file may register any slug maki does not ship
+    /// without a grant: it runs with every permission the user's `plugin.toml`
+    /// grants, so a separate approval would add no protection. A slug maki
+    /// ships stays reserved.
     #[test]
-    fn a_served_catalog_slug_is_reserved_for_third_parties() {
+    fn a_config_load_registers_any_slug_maki_does_not_ship() {
+        const SLUG: &str = "config-registered";
+        const REGISTERED: &str = "the config load must register the slug";
+        register_loaded_as(registration(SLUG), DeclAuthority::Config, &[]).expect(REGISTERED);
+        assert!(is_registered(SLUG), "{REGISTERED}");
+    }
+
+    /// Installing a plugin is an explicit act the user reviews, so a slug maki
+    /// only serves from models.dev is a third party's to replace once granted:
+    /// the plugin takes over the slug, and the catalog listing drops it. A
+    /// slug maki ships stays reserved (`a_shipped_slug_is_reserved`), and a
+    /// slug without its grant is refused
+    /// (`an_ungranted_slug_is_refused`).
+    #[test]
+    fn a_third_party_plugin_replaces_a_served_catalog_slug() {
         const CATALOG_SLUG: &str = "served-catalog";
+        const TAKEOVER_FAILED: &str = "the registration must have taken the slug";
+        const REPLACED: &str = "the catalog must stop listing the replaced slug";
         let provider = catalog::schema::CatalogProvider {
             name: DISPLAY_NAME.into(),
             env: Vec::new(),
@@ -2480,11 +3418,73 @@ mod tests {
             StateDir::from_path(Default::default()),
         );
 
-        let error =
-            register_loaded_as(registration(CATALOG_SLUG), DeclAuthority::ThirdParty).unwrap_err();
+        let granted = [CATALOG_SLUG.to_owned()];
+        register_loaded_as(
+            registration(CATALOG_SLUG),
+            DeclAuthority::ThirdParty,
+            &granted,
+        )
+        .expect("a granted catalog slug is a third party's to replace");
 
-        assert!(matches!(error, RegisterError::ReservedSlug(_)), "{error}");
-        assert!(!is_registered(CATALOG_SLUG), "{RESERVED_SLUG_TAKEN}");
+        assert!(is_registered(CATALOG_SLUG), "{TAKEOVER_FAILED}");
+        assert!(
+            !catalog::catalog_providers_if_available()
+                .expect("seeded")
+                .iter()
+                .any(|provider| provider.slug == CATALOG_SLUG),
+            "{REPLACED}"
+        );
+    }
+
+    /// A slug the catalog does not serve registers without a grant, and a
+    /// granted slug stays owned when the load fails. A bundled plugin ships
+    /// inside the binary: that is maki's own say so, no grant needed.
+    #[test]
+    fn an_ungranted_slug_is_refused() {
+        const NOT_TAKEN: &str = "a refused slug must not be serving it";
+        const STILL_LISTED: &str = "the catalog must keep listing the refused slug";
+        const BUNDLED_TAKEOVER_FAILED: &str = "a bundled plugin registers without a grant";
+
+        register_loaded_as(
+            registration("plain-ungranted"),
+            DeclAuthority::ThirdParty,
+            &[],
+        )
+        .expect("a slug the catalog does not serve registers without a grant");
+
+        // A slug the catalog serves: refused the same way, and the catalog
+        // keeps listing it.
+        const CATALOG_SLUG: &str = "ungranted-catalog";
+        let provider = catalog::schema::CatalogProvider {
+            name: DISPLAY_NAME.into(),
+            env: Vec::new(),
+            npm: catalog::ALLOWED_NPM[0].into(),
+            api: Some(EXAMPLE_BASE_URL.into()),
+            models: HashMap::new(),
+        };
+        catalog::seed_catalog_for_tests(
+            HashMap::from([(CATALOG_SLUG.into(), provider)]),
+            StateDir::from_path(Default::default()),
+        );
+
+        let error = register_loaded_as(registration(CATALOG_SLUG), DeclAuthority::ThirdParty, &[])
+            .unwrap_err();
+        assert!(
+            matches!(error, RegisterError::UngrantedTakeover(_)),
+            "{error}"
+        );
+        assert!(!is_registered(CATALOG_SLUG), "{NOT_TAKEN}");
+        assert!(
+            catalog::catalog_providers_if_available()
+                .expect("seeded")
+                .iter()
+                .any(|provider| provider.slug == CATALOG_SLUG),
+            "{STILL_LISTED}"
+        );
+
+        register_loaded_as(registration(CATALOG_SLUG), DeclAuthority::Bundled, &[])
+            .expect(BUNDLED_TAKEOVER_FAILED);
+        assert!(is_registered(CATALOG_SLUG), "{BUNDLED_TAKEOVER_FAILED}");
     }
 
     const UPSTREAM_SAID_NO: &str = "upstream said no";
@@ -2501,11 +3501,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn map_error_absent_leaves_the_error_untouched() {
+    #[tokio::test]
+    async fn map_error_absent_leaves_the_error_untouched() {
         let provider = provider_with(ProviderHooks::default());
-        let error =
-            smol::block_on(provider.mapped::<()>(Err(api_error(NOT_RETRYABLE, None)))).unwrap_err();
+        let error = provider
+            .mapped::<()>(Err(api_error(NOT_RETRYABLE, None)))
+            .await
+            .unwrap_err();
         assert!(matches!(
             error,
             AgentError::Api {
@@ -2518,8 +3520,8 @@ mod tests {
 
     /// The hook restates status and message. Retryability and `Retry-After`
     /// stay maki's to decide.
-    #[test]
-    fn map_error_remaps_the_status_only() {
+    #[tokio::test]
+    async fn map_error_remaps_the_status_only() {
         const RETRY_AFTER: Duration = Duration::from_secs(7);
         const REMAPPED: &str = "slow down";
         let provider = provider_with(ProviderHooks {
@@ -2530,9 +3532,10 @@ mod tests {
             ..ProviderHooks::default()
         });
 
-        let error =
-            smol::block_on(provider.mapped::<()>(Err(api_error(NOT_RETRYABLE, Some(RETRY_AFTER)))))
-                .unwrap_err();
+        let error = provider
+            .mapped::<()>(Err(api_error(NOT_RETRYABLE, Some(RETRY_AFTER))))
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&error, AgentError::Api { status: RATE_LIMITED, message, .. } if message == REMAPPED)
@@ -2599,20 +3602,27 @@ mod tests {
     /// What the per-slug auth cell must and must not carry across a reload: a
     /// slug that has minted nothing takes the fresh declaration, an origin a
     /// hook leased survives as long as the new declaration still covers it,
-    /// and it goes the moment a narrowed host list stops covering it.
+    /// and it goes the moment a narrowed host list stops covering it, even when
+    /// the new credentials fail to resolve.
     ///
     /// The origin is always the hook's. A declared `base_url` is the codec's
     /// last resort and never reaches the auth cell, which is what keeps a
     /// plugin from outranking the user's `<SLUG>_BASE_URL`.
-    #[test_case(false, true, None ; "an_unminted_slug_takes_the_fresh_declaration")]
-    #[test_case(true, true, Some(OTHER_BASE_URL) ; "a_leased_origin_survives_the_reload")]
-    #[test_case(true, false, None ; "narrowing_the_hosts_drops_an_origin_they_no_longer_cover")]
-    fn a_reload_re_reads_the_declaration(
+    #[test_case(false, true, false, None ; "an_unminted_slug_takes_the_fresh_declaration")]
+    #[test_case(true, true, false, Some(OTHER_BASE_URL) ; "a_leased_origin_survives_the_reload")]
+    #[test_case(true, false, false, None ; "narrowing_the_hosts_drops_an_origin_they_no_longer_cover")]
+    #[test_case(true, true, true, Some(OTHER_BASE_URL) ; "a_covered_origin_survives_credentials_that_fail")]
+    #[test_case(true, false, true, None ; "narrowing_the_hosts_drops_an_origin_even_when_the_credentials_fail")]
+    #[tokio::test]
+    async fn a_reload_re_reads_the_declaration(
         minted: bool,
         still_covered: bool,
+        unresolvable_key: bool,
         expected: Option<&str>,
     ) {
         const SLUG: &str = "redeclare-plugin";
+        const ENV_VAR: &str = "MAKI_TEST_REDECLARE_PLUGIN_KEY";
+        const NO_HEADER_KEY: &str = "sk-\u{1}";
         let declaration = |covers_the_lease: bool| {
             let mut reg = registration(SLUG);
             if covers_the_lease {
@@ -2627,7 +3637,7 @@ mod tests {
         }
         register_loaded(first).unwrap();
         if minted {
-            smol::block_on(entry(SLUG).unwrap().ensure_auth()).unwrap();
+            entry(SLUG).unwrap().ensure_auth().await.unwrap();
             assert_eq!(
                 base_url(SLUG).as_deref(),
                 Some(OTHER_BASE_URL),
@@ -2635,7 +3645,12 @@ mod tests {
             );
         }
 
-        register_loaded(declaration(still_covered)).unwrap();
+        let mut reload = declaration(still_covered);
+        if unresolvable_key {
+            unsafe { std::env::set_var(ENV_VAR, NO_HEADER_KEY) };
+            reload.decl.api_key_env = Some(ENV_VAR.to_string());
+        }
+        register_loaded(reload).unwrap();
 
         assert_eq!(base_url(SLUG).as_deref(), expected);
     }

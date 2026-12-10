@@ -2,23 +2,31 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use maki_config_macro::ConfigSection;
+use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use maki_config_macro::{ConfigSection, Merge};
 use maki_storage::paths;
 use maki_storage::sessions::{SessionMeta, StoredThinking, ThinkingParseError};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::VariantArray;
 use thiserror::Error;
 use tracing::warn;
 
-const PROJECT_DIR: &str = ".maki";
+pub const PROJECT_DIR: &str = ".maki";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
+const OLD_MCP_PREFIX: &str = "mcp:";
 pub const UNTRUSTED_PROJECT_WRITE: &str =
     "folder is not trusted, so nothing was saved to .maki/permissions.toml";
+
+/// Held across `append_permission_rule`'s read-modify-write, so always-answers
+/// from any session or tab of this process land one after another instead of
+/// the last write dropping the others.
+static PERMISSION_WRITE: Mutex<()> = Mutex::new(());
 
 pub mod project;
 pub use project::{GatedFile, ProjectConfig, policy_grant};
@@ -29,8 +37,14 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2000;
 pub const DEFAULT_FLASH_DURATION_MS: u64 = 1500;
 pub const DEFAULT_TYPEWRITER_MS_PER_CHAR: u64 = 4;
-pub const DEFAULT_MOUSE_SCROLL_LINES: u32 = 3;
+/// macOS terminals already send more wheel events the faster you scroll, so
+/// one line per event is enough there.
+pub const DEFAULT_MOUSE_SCROLL_LINES: u32 = if cfg!(target_os = "macos") { 1 } else { 3 };
 pub const DEFAULT_MAX_INPUT_LINES: u32 = 20;
+pub const DEFAULT_THINKING_LINES: usize = 3;
+const NEVER_COLLAPSE_THINKING: i64 = -1;
+const THINKING_LINES_RANGE: &str =
+    "thinking_lines must be -1 (never collapse), 0 (header only) or a row count";
 
 pub const MIN_MAX_INPUT_LINES: u32 = 1;
 
@@ -75,7 +89,6 @@ const MAX_COMPACTION_PERCENT: u8 = 99;
 const COMPACTION_BUFFER_EXPECTED: &str =
     r#"a token count (e.g. 12000) or a percent of the context window (e.g. "20%")"#;
 pub const MIN_MOUSE_SCROLL_LINES: u32 = 1;
-pub const MIN_TOOL_OUTPUT_LINES: usize = 1;
 pub const MIN_MAX_LOG_BYTES_MB: u64 = 1;
 pub const MIN_MAX_LOG_FILES: u32 = 1;
 pub const MIN_INPUT_HISTORY_SIZE: usize = 10;
@@ -93,6 +106,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "code_execution",
+    "completion",
     "deepseek",
     "edit",
     "glob",
@@ -131,17 +145,11 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
     "tensorx",
 ];
 
-/// Bundled plugins that ship switched off. They load only when a config says
-/// `plugins.<name> = { enabled = true }`, and the config layer accepts their
-/// tables either way so that line is not itself an error.
-///
-/// A plugin belongs here while what it does is worth shipping but what it
-/// costs at scale is not yet known.
-pub const OPTIONAL_BUILTINS: &[&str] = &["completion"];
+/// The [`DEFAULT_BUILTINS`] that only add UI or commands and register no tool,
+/// so their names stay free for MCP servers and are not valid tool names.
+pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "sessions", "thinking"];
 
-/// These used to be their own `tools.<name>` tables and are now edit plugin
-/// options; the config layer uses this list to reject the old form with a
-/// pointer to the new one.
+/// Tools the edit plugin provides alongside `edit`, toggled through its options.
 pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"];
 
 pub const FILE_WRITE_TOOLS: &[&str] = &["write", "edit", "multiedit", "edit_lines", "insert_lines"];
@@ -163,6 +171,11 @@ pub enum Permission {
     Net,
     Run,
     Env,
+    Agent,
+    SessionRead,
+    SessionWrite,
+    SessionSettings,
+    Input,
 }
 
 impl Permission {
@@ -195,6 +208,11 @@ impl Permission {
             Permission::Net => "net",
             Permission::Run => "run",
             Permission::Env => "env",
+            Permission::Agent => "agent",
+            Permission::SessionRead => "session_read",
+            Permission::SessionWrite => "session_write",
+            Permission::SessionSettings => "session_settings",
+            Permission::Input => "input",
         }
     }
 
@@ -208,6 +226,19 @@ impl Permission {
             Permission::Net => "outbound network requests",
             Permission::Run => "starting processes",
             Permission::Env => "reading the process environment, where secrets live",
+            Permission::Agent => {
+                "starting model turns: prompting a chat, or running its own sessions"
+            }
+            Permission::SessionRead => {
+                "reading conversation content: session history, the chat input draft, and the content fields of events"
+            }
+            Permission::SessionWrite => {
+                "adding to, removing, or creating conversation content: new sessions, prompts, notices, and deleting sessions or task transcripts"
+            }
+            Permission::SessionSettings => {
+                "changing how a session runs without touching its content: mode, title, model, thinking, fast mode, working directory, and workflow"
+            }
+            Permission::Input => "changing the chat input, which is what your next Enter sends",
         }
     }
 }
@@ -414,24 +445,10 @@ pub enum ConfigError {
     #[error("invalid config: always_thinking: {0}")]
     Thinking(#[from] ThinkingParseError),
     #[error(
-        "invalid config: plugins.{tool} was removed; {tool} is provided by the edit plugin, \
-         set plugins.edit = {{ {tool} = true|false }} instead"
-    )]
-    RemovedEditSubTool { tool: &'static str },
-    #[error(
         "invalid config: plugins.{plugin}: no bundled plugin or installed \
          package is named \"{plugin}\" (available: {valid})"
     )]
     UnknownPlugin { plugin: String, valid: String },
-    #[error(
-        "invalid config: the `tools` table in maki.setup was renamed to `plugins` \
-         (plugins can provide more than tools).\n\n\
-         Fix your config with:\n\n    \
-         sed -i.bak 's/^\\( *\\)tools *=/\\1plugins =/' ~/.config/maki/init.lua\n\n\
-         Run it on .maki/init.lua too if you keep a project config. \
-         A .bak backup is left next to the file."
-    )]
-    RenamedToolsTable,
     #[error("invalid config: provider.{field} contains invalid glob pattern `{pattern}`: {source}")]
     InvalidModelPattern {
         field: &'static str,
@@ -441,6 +458,14 @@ pub enum ConfigError {
     },
     #[error("invalid config: trust.paths contains invalid glob pattern `{pattern}`: {source}")]
     InvalidTrustPattern {
+        pattern: String,
+        #[source]
+        source: globset::Error,
+    },
+    #[error(
+        "invalid config: instructions.overrides contains invalid glob pattern `{pattern}`: {source}"
+    )]
+    InvalidOverridePattern {
         pattern: String,
         #[source]
         source: globset::Error,
@@ -464,10 +489,12 @@ fn check(
     Ok(())
 }
 
-macro_rules! merge_option {
-    ($self:ident, $overlay:ident, $($field:ident),+) => {
-        $(if $overlay.$field.is_some() { $self.$field = $overlay.$field; })+
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingDisplay {
+    #[default]
+    Summarized,
+    Updates,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -519,7 +546,7 @@ impl SessionDefaults {
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct RawConfig {
     pub always_yolo: Option<bool>,
@@ -527,56 +554,52 @@ pub struct RawConfig {
     pub always_workflow: Option<bool>,
     pub always_thinking: Option<AlwaysThinking>,
     #[serde(default)]
+    #[merge(nested)]
     pub ui: UiFileConfig,
+    #[merge(nested)]
     pub agent: AgentFileConfig,
+    #[merge(nested)]
     pub provider: ProviderFileConfig,
+    #[merge(nested)]
     pub storage: StorageFileConfig,
+    #[merge(nested)]
     pub net: NetFileConfig,
+    #[merge(nested)]
     pub remote_control: RemoteControlFileConfig,
+    #[merge(nested)]
     pub anchor: AnchorFileConfig,
+    #[merge(nested)]
     pub trust: TrustFileConfig,
+    #[merge(nested)]
+    pub instructions: InstructionsFileConfig,
+    #[merge(nested)]
     pub telemetry: TelemetryConfig,
+    #[merge(with = merge_plugins)]
     pub plugins: HashMap<String, PluginFileConfig>,
-    /// Renamed to `plugins`; kept so old configs fail with a pointer to the
-    /// new name instead of a generic unknown-field error.
-    tools: HashMap<String, PluginFileConfig>,
+}
+
+fn merge_plugins(
+    base: &mut HashMap<String, PluginFileConfig>,
+    overlay: HashMap<String, PluginFileConfig>,
+) {
+    for (name, plugin) in overlay {
+        let entry = base.entry(name).or_default();
+        if plugin.enabled.is_some() {
+            entry.enabled = plugin.enabled;
+        }
+        entry.opts.extend(plugin.opts);
+    }
 }
 
 impl RawConfig {
-    pub fn merge(&mut self, overlay: RawConfig) {
-        merge_option!(
-            self,
-            overlay,
-            always_yolo,
-            always_fast,
-            always_workflow,
-            always_thinking
-        );
-        self.ui.merge(overlay.ui);
-        self.agent.merge(overlay.agent);
-        self.provider.merge(overlay.provider);
-        self.storage.merge(overlay.storage);
-        self.net.merge(overlay.net);
-        self.remote_control.merge(overlay.remote_control);
-        self.anchor.merge(overlay.anchor);
-        self.trust.merge(overlay.trust);
-        self.telemetry.merge(overlay.telemetry);
-        for (name, plugin) in overlay.plugins {
-            let entry = self.plugins.entry(name).or_default();
-            if plugin.enabled.is_some() {
-                entry.enabled = plugin.enabled;
-            }
-            entry.opts.extend(plugin.opts);
-        }
-        self.tools.extend(overlay.tools);
-    }
-
     /// `packages` are the external package names discovery found. They are
     /// passed in rather than stored, because an installed package is host
     /// state: it is not written in any config file and must not survive a
     /// merge between two of them.
     pub fn into_config(self, packages: &[String]) -> Result<Config, ConfigError> {
         self.validate_plugin_tables(packages)?;
+        let mut agent = AgentConfig::from_file(self.agent);
+        agent.instructions = InstructionsConfig::from_file(self.instructions)?;
         Ok(Config {
             always_yolo: self.always_yolo.unwrap_or(false),
             session_defaults: SessionDefaults {
@@ -588,7 +611,7 @@ impl RawConfig {
                     .transpose()?,
             },
             ui: UiConfig::from_file(self.ui),
-            agent: AgentConfig::from_file(self.agent),
+            agent,
             provider: ProviderConfig::from_file(self.provider)?,
             storage: StorageConfig::from_file(self.storage),
             net: NetConfig::from_file(self.net),
@@ -604,27 +627,14 @@ impl RawConfig {
     /// A `plugins.<name>` key that matches no bundled plugin is a typo or an
     /// old config, so fail loudly instead of letting it silently drift.
     fn validate_plugin_tables(&self, packages: &[String]) -> Result<(), ConfigError> {
-        if !self.tools.is_empty() {
-            return Err(ConfigError::RenamedToolsTable);
-        }
-        for &name in EDIT_SUB_TOOLS {
-            if self.plugins.contains_key(name) {
-                return Err(ConfigError::RemovedEditSubTool { tool: name });
-            }
-        }
         let mut unknown: Vec<&String> = self
             .plugins
             .keys()
-            .filter(|name| {
-                !DEFAULT_BUILTINS.contains(&name.as_str())
-                    && !OPTIONAL_BUILTINS.contains(&name.as_str())
-                    && !packages.contains(name)
-            })
+            .filter(|name| !DEFAULT_BUILTINS.contains(&name.as_str()) && !packages.contains(name))
             .collect();
         unknown.sort();
         if let Some(&plugin) = unknown.first() {
             let mut valid: Vec<&str> = DEFAULT_BUILTINS.to_vec();
-            valid.extend(OPTIONAL_BUILTINS);
             valid.extend(packages.iter().map(String::as_str));
             valid.sort_unstable();
             return Err(ConfigError::UnknownPlugin {
@@ -646,44 +656,82 @@ pub struct PluginFileConfig {
     pub opts: JsonMap<String, JsonValue>,
 }
 
-#[derive(Deserialize, Default, Debug)]
+/// `ui.theme`: a theme for each terminal background. A single name is
+/// shorthand for the same theme on both.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(from = "ThemeSpec")]
+pub struct ThemePair {
+    pub light: String,
+    pub dark: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ThemeSpec {
+    Name(String),
+    Pair { light: String, dark: String },
+}
+
+impl From<ThemeSpec> for ThemePair {
+    fn from(spec: ThemeSpec) -> Self {
+        match spec {
+            ThemeSpec::Name(name) => Self {
+                light: name.clone(),
+                dark: name,
+            },
+            ThemeSpec::Pair { light, dark } => Self { light, dark },
+        }
+    }
+}
+
+impl ThemePair {
+    pub fn name(&self, light_background: bool) -> &str {
+        if light_background {
+            &self.light
+        } else {
+            &self.dark
+        }
+    }
+
+    pub fn follows_background(&self) -> bool {
+        self.light != self.dark
+    }
+}
+
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiFileConfig {
     pub splash_animation: Option<bool>,
     pub scrollbar: Option<bool>,
     pub inline_images: Option<bool>,
     pub notifications: Option<NotificationMethod>,
+    pub program_status: Option<bool>,
     pub flash_duration_ms: Option<u64>,
     pub typewriter_ms_per_char: Option<u64>,
     pub mouse_scroll_lines: Option<u32>,
-    pub show_thinking: Option<bool>,
-    pub theme: Option<String>,
+    pub thinking_lines: Option<ThinkingLines>,
+    pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
+    #[merge(nested_option)]
     pub tool_output_lines: Option<ToolOutputLinesFile>,
     pub max_input_lines: Option<u32>,
 }
 
-impl UiFileConfig {
-    fn merge(&mut self, overlay: UiFileConfig) {
-        merge_option!(
-            self,
-            overlay,
-            splash_animation,
-            scrollbar,
-            inline_images,
-            notifications,
-            flash_duration_ms,
-            typewriter_ms_per_char,
-            mouse_scroll_lines,
-            show_thinking,
-            theme,
-            clock_format,
-            max_input_lines
-        );
-        match (self.tool_output_lines.as_mut(), overlay.tool_output_lines) {
-            (Some(base), Some(over)) => base.merge(over),
-            (None, Some(over)) => self.tool_output_lines = Some(over),
-            _ => {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingLines {
+    Never,
+    /// Rows as wrapped on screen, not source lines, so a long paragraph
+    /// cannot sneak past the limit.
+    Tail(usize),
+}
+
+impl<'de> Deserialize<'de> for ThinkingLines {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match i64::deserialize(deserializer)? {
+            NEVER_COLLAPSE_THINKING => Ok(Self::Never),
+            rows => usize::try_from(rows)
+                .map(Self::Tail)
+                .map_err(|_| D::Error::custom(THINKING_LINES_RANGE)),
         }
     }
 }
@@ -695,39 +743,8 @@ pub enum NotificationMethod {
     Auto,
     Osc9,
     Bell,
+    Notify,
     Off,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct ToolOutputLinesFile {
-    pub bash: Option<usize>,
-    pub code_execution: Option<usize>,
-    pub task: Option<usize>,
-    pub index: Option<usize>,
-    pub grep: Option<usize>,
-    pub read: Option<usize>,
-    pub write: Option<usize>,
-    pub web: Option<usize>,
-    pub other: Option<usize>,
-}
-
-impl ToolOutputLinesFile {
-    fn merge(&mut self, overlay: ToolOutputLinesFile) {
-        merge_option!(
-            self,
-            overlay,
-            bash,
-            code_execution,
-            task,
-            index,
-            grep,
-            read,
-            write,
-            web,
-            other
-        );
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -798,7 +815,7 @@ impl<'de> Deserialize<'de> for CompactionBuffer {
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentFileConfig {
     pub max_output_bytes: Option<usize>,
@@ -810,27 +827,11 @@ pub struct AgentFileConfig {
     pub post_compaction_instructions: Option<String>,
     pub stale_read_check: Option<bool>,
     pub rtk: Option<bool>,
+    pub shell: Option<ShellPreference>,
+    pub thinking_display: Option<ThinkingDisplay>,
 }
 
-impl AgentFileConfig {
-    fn merge(&mut self, overlay: AgentFileConfig) {
-        merge_option!(
-            self,
-            overlay,
-            max_output_bytes,
-            max_output_lines,
-            max_continuation_turns,
-            max_turn_output,
-            compaction_buffer,
-            compaction_instructions,
-            post_compaction_instructions,
-            stale_read_check,
-            rtk
-        );
-    }
-}
-
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderFileConfig {
     pub default_model: Option<String>,
@@ -845,41 +846,16 @@ pub struct ProviderFileConfig {
     pub max_timeout_retries: Option<u32>,
 }
 
-impl ProviderFileConfig {
-    fn merge(&mut self, overlay: ProviderFileConfig) {
-        merge_option!(
-            self,
-            overlay,
-            default_model,
-            allowed_models,
-            excluded_models,
-            connect_timeout_secs,
-            low_speed_timeout_secs,
-            stream_timeout_secs,
-            retry_base_ms,
-            retry_max_ms,
-            max_retries,
-            max_timeout_retries
-        );
-    }
-}
-
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetFileConfig {
     pub allowed_private_hosts: Option<Vec<String>>,
 }
 
-impl NetFileConfig {
-    fn merge(&mut self, overlay: NetFileConfig) {
-        merge_option!(self, overlay, allowed_private_hosts);
-    }
-}
-
 /// Folder trust answered ahead of time. Only the global `init.lua` may set
 /// this: a folder cannot vouch for itself, and `maki-lua` strips the table
 /// from every other scope before it reaches here.
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrustFileConfig {
     pub paths: Option<Vec<String>>,
@@ -887,10 +863,6 @@ pub struct TrustFileConfig {
 }
 
 impl TrustFileConfig {
-    fn merge(&mut self, overlay: TrustFileConfig) {
-        merge_option!(self, overlay, paths, prompt);
-    }
-
     /// Whether the file mentioned trust at all, so the scope that is not
     /// allowed to set it can warn about exactly the configs that tried.
     pub fn is_set(&self) -> bool {
@@ -898,7 +870,52 @@ impl TrustFileConfig {
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
+/// Which instruction files Maki loads. Only the global `init.lua` may set
+/// this: a project file that could pick its own instructions would be
+/// trusting itself, and `maki-lua` strips the table from every other scope
+/// before it reaches here.
+#[derive(Deserialize, Default, Debug, Clone, Merge)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstructionsFileConfig {
+    /// Replaces the built-in file list. An empty list loads no project
+    /// instruction files at all; `AGENTS.local.md` still loads.
+    pub files: Option<Vec<String>>,
+    /// Per-checkout overrides of `files`, matched by local `path` glob, git
+    /// `remote` glob, or both. The first matching entry wins.
+    #[merge(with = replace_if_non_empty)]
+    pub overrides: Vec<ProjectOverrideFileConfig>,
+}
+
+impl InstructionsFileConfig {
+    /// Whether the file mentioned instructions at all, so the scope that is
+    /// not allowed to set them can warn about exactly the configs that tried.
+    pub fn is_set(&self) -> bool {
+        self.files.is_some() || !self.overrides.is_empty()
+    }
+}
+
+fn replace_if_non_empty<T>(base: &mut Vec<T>, overlay: Vec<T>) {
+    if !overlay.is_empty() {
+        *base = overlay;
+    }
+}
+
+/// One entry of the `instructions.overrides` list: a per-checkout file list,
+/// matched by local `path` glob, git `remote` glob, or both.
+#[derive(Deserialize, Default, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectOverrideFileConfig {
+    /// Glob matched against the canonical project root, like `trust.paths`.
+    pub path: Option<String>,
+    /// Glob matched against every git remote URL of the project, normalized
+    /// to `host/path` (scheme, user, port and `.git` suffix removed).
+    pub remote: Option<String>,
+    /// The file list that applies when this entry matches. `None` keeps the
+    /// global `files`.
+    pub files: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct RemoteControlFileConfig {
     pub domain: Option<String>,
@@ -907,15 +924,9 @@ pub struct RemoteControlFileConfig {
     pub auto_start: Option<bool>,
 }
 
-impl RemoteControlFileConfig {
-    fn merge(&mut self, overlay: RemoteControlFileConfig) {
-        merge_option!(self, overlay, domain, port, bind, auto_start);
-    }
-}
-
 /// Anchor-server connection: when set, `/rc` dials the anchor instead of
 /// binding its own listener, and the anchor URL replaces the local one.
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct AnchorFileConfig {
     pub url: Option<String>,
@@ -923,30 +934,12 @@ pub struct AnchorFileConfig {
     pub token: Option<String>,
 }
 
-impl AnchorFileConfig {
-    fn merge(&mut self, overlay: AnchorFileConfig) {
-        merge_option!(self, overlay, url, name, token);
-    }
-}
-
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageFileConfig {
     pub max_log_bytes_mb: Option<u64>,
     pub max_log_files: Option<u32>,
     pub input_history_size: Option<usize>,
-}
-
-impl StorageFileConfig {
-    fn merge(&mut self, overlay: StorageFileConfig) {
-        merge_option!(
-            self,
-            overlay,
-            max_log_bytes_mb,
-            max_log_files,
-            input_history_size
-        );
-    }
 }
 
 #[derive(Default)]
@@ -977,20 +970,21 @@ impl<'de> Deserialize<'de> for PermissionsFileConfig {
         let table = toml::Table::deserialize(deserializer)?;
         let default = table
             .get("default")
-            .and_then(|v| DefaultEffect::deserialize(v.clone()).ok())
-            .or_else(|| {
-                table
-                    .get("allow_all")?
-                    .as_bool()?
-                    .then_some(DefaultEffect::Allow)
-            });
+            .and_then(|v| DefaultEffect::deserialize(v.clone()).ok());
 
         let mut tools = HashMap::new();
         let mut mcp_rules = Vec::new();
         let mut mcp_defaults = HashMap::new();
 
         for (k, v) in table.iter() {
-            if k.is_empty() || k == "allow_all" || k == "default" {
+            if k.is_empty() || k == "default" {
+                continue;
+            }
+            if k.starts_with(OLD_MCP_PREFIX) {
+                tracing::warn!(
+                    key = k.as_str(),
+                    "[\"{k}\"] is the old MCP format and is ignored: move it to [mcp.<server>]"
+                );
                 continue;
             }
             if k == "mcp" {
@@ -1007,18 +1001,18 @@ impl<'de> Deserialize<'de> for PermissionsFileConfig {
                         } else {
                             tracing::warn!(
                                 server = server_name.as_str(),
-                                "[mcp.{server_name}] is not a table — skipping"
+                                "[mcp.{server_name}] is not a table: skipping"
                             );
                         }
                     }
                 } else {
-                    tracing::warn!("[mcp] is not a table (got {}) — skipping", v.type_str());
+                    tracing::warn!("[mcp] is not a table (got {}): skipping", v.type_str());
                 }
             } else if let Ok(tp) = v.clone().try_into::<ToolPermissions>() {
                 if k.contains('.') {
                     tracing::warn!(
                         key = k.as_str(),
-                        "tool section [{k}] contains a dot — did you mean [mcp.{k}]? Skipping."
+                        "tool section [{k}] contains a dot: did you mean [mcp.{k}]? Skipping."
                     );
                 } else {
                     tools.insert(k.clone(), tp);
@@ -1282,9 +1276,15 @@ pub struct UiConfig {
         default = NotificationMethod::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "Terminal notification method: auto, osc9, bell, or off"
+        desc = "Notification method: auto, osc9, bell, notify, or off"
     )]
     pub notifications: NotificationMethod,
+
+    #[config(
+        default = true,
+        desc = "Report session state (idle, working, blocked, done, error) to the terminal with OSC 7501"
+    )]
+    pub program_status: bool,
 
     #[config(default = DEFAULT_FLASH_DURATION_MS, desc = "Duration of flash messages (ms)")]
     pub flash_duration_ms: u64,
@@ -1292,23 +1292,30 @@ pub struct UiConfig {
     #[config(default = DEFAULT_TYPEWRITER_MS_PER_CHAR, desc = "Typewriter effect speed (ms/char)")]
     pub typewriter_ms_per_char: u64,
 
-    #[config(default = DEFAULT_MOUSE_SCROLL_LINES, min = MIN_MOUSE_SCROLL_LINES, desc = "Lines per mouse wheel scroll")]
+    #[config(
+        default = DEFAULT_MOUSE_SCROLL_LINES,
+        min = MIN_MOUSE_SCROLL_LINES,
+        default_doc = "1 on macOS, 3 elsewhere",
+        desc = "Lines per mouse wheel scroll. Use 1 when your terminal runs on a Mac and Maki runs remotely, e.g. over SSH"
+    )]
     pub mouse_scroll_lines: u32,
 
     #[config(default = DEFAULT_MAX_INPUT_LINES, min = MIN_MAX_INPUT_LINES, desc = "Maximum visible input lines")]
     pub max_input_lines: u32,
 
     #[config(
-        default = true,
-        desc = "When true (default), show full model reasoning live and persisted. When false, hide reasoning behind an indicator (thinking> ...) with a click-to-expand hint, both while thinking and after it completes"
+        default = ThinkingLines::Tail(DEFAULT_THINKING_LINES),
+        ty = "integer",
+        default_doc = "3",
+        desc = "Collapse model reasoning to its header and last N lines. Click to toggle. 0 shows only the header, -1 never collapses"
     )]
-    pub show_thinking: bool,
+    pub thinking_lines: ThinkingLines,
 
     #[config(default = ClockFormat::System, ty = "String", default_doc = "system", desc = "Clock format for timestamps: \"12h\", \"24h\", or \"system\" (follow the OS preference, 24h when unknown)")]
     pub clock_format: ClockFormat,
 
     #[config(skip, default = "None")]
-    pub theme: Option<String>,
+    pub theme: Option<ThemePair>,
 
     #[config(skip, default = "ToolOutputLines::default()")]
     pub tool_output_lines: ToolOutputLines,
@@ -1325,119 +1332,86 @@ impl UiConfig {
             scrollbar: f.scrollbar.unwrap_or(true),
             inline_images: f.inline_images.unwrap_or(true),
             notifications: f.notifications.unwrap_or_default(),
+            program_status: f.program_status.unwrap_or(true),
             flash_duration_ms: f.flash_duration_ms.unwrap_or(DEFAULT_FLASH_DURATION_MS),
             typewriter_ms_per_char: f
                 .typewriter_ms_per_char
                 .unwrap_or(DEFAULT_TYPEWRITER_MS_PER_CHAR),
             mouse_scroll_lines: f.mouse_scroll_lines.unwrap_or(DEFAULT_MOUSE_SCROLL_LINES),
             max_input_lines: f.max_input_lines.unwrap_or(DEFAULT_MAX_INPUT_LINES),
-            show_thinking: f.show_thinking.unwrap_or(true),
+            thinking_lines: f
+                .thinking_lines
+                .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
             clock_format: f.clock_format.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
         }
     }
-
-    pub fn validate_all(&self) -> Result<(), ConfigError> {
-        self.validate()?;
-        self.tool_output_lines.validate()?;
-        Ok(())
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToolOutputLines {
-    pub bash: usize,
-    pub code_execution: usize,
-    pub task: usize,
-    pub index: usize,
-    pub grep: usize,
-    pub read: usize,
-    pub write: usize,
-    pub web: usize,
-    pub other: usize,
+/// Declares every `ui.tool_output_lines` key once: the file struct, the
+/// resolved struct, its defaults and the lookup by field all come from this
+/// list.
+macro_rules! tool_output_lines {
+    ($($field:ident = $default:expr),+ $(,)?) => {
+        #[derive(Deserialize, Default, Debug, Merge)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct ToolOutputLinesFile {
+            $(pub $field: Option<usize>,)+
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct ToolOutputLines {
+            $(pub $field: usize,)+
+        }
+
+        impl ToolOutputLines {
+            pub const DEFAULT: Self = Self { $($field: $default),+ };
+
+            pub const FIELD_DEFAULTS: &[(&'static str, usize)] =
+                &[$((stringify!($field), Self::DEFAULT.$field)),+];
+
+            fn from_file(f: Option<ToolOutputLinesFile>) -> Self {
+                let f = f.unwrap_or_default();
+                Self { $($field: f.$field.unwrap_or(Self::DEFAULT.$field)),+ }
+            }
+
+            pub fn get(&self, tool: &str) -> usize {
+                match Self::field_for(tool) {
+                    $(stringify!($field) => self.$field,)+
+                    _ => self.other,
+                }
+            }
+        }
+    };
+}
+
+tool_output_lines! {
+    bash = 3,
+    code_execution = 3,
+    task = 3,
+    index = 0,
+    grep = 3,
+    read = 0,
+    write = 5,
+    web = 3,
+    other = 3,
 }
 
 impl ToolOutputLines {
-    pub const DEFAULT: Self = Self {
-        bash: 5,
-        code_execution: 5,
-        task: 5,
-        index: 3,
-        grep: 3,
-        read: 3,
-        write: 7,
-        web: 3,
-        other: 3,
-    };
-
-    pub const FIELD_DEFAULTS: &[(&'static str, usize)] = &[
-        ("bash", Self::DEFAULT.bash),
-        ("code_execution", Self::DEFAULT.code_execution),
-        ("task", Self::DEFAULT.task),
-        ("index", Self::DEFAULT.index),
-        ("grep", Self::DEFAULT.grep),
-        ("read", Self::DEFAULT.read),
-        ("write", Self::DEFAULT.write),
-        ("web", Self::DEFAULT.web),
-        ("other", Self::DEFAULT.other),
-    ];
-
-    fn from_file(f: Option<ToolOutputLinesFile>) -> Self {
-        let d = Self::DEFAULT;
-        let f = f.unwrap_or_default();
-        Self {
-            bash: f.bash.unwrap_or(d.bash),
-            code_execution: f.code_execution.unwrap_or(d.code_execution),
-            task: f.task.unwrap_or(d.task),
-            index: f.index.unwrap_or(d.index),
-            grep: f.grep.unwrap_or(d.grep),
-            read: f.read.unwrap_or(d.read),
-            write: f.write.unwrap_or(d.write),
-            web: f.web.unwrap_or(d.web),
-            other: f.other.unwrap_or(d.other),
-        }
-    }
-
-    fn fields(&self) -> [(&'static str, usize); 9] {
-        [
-            ("bash", self.bash),
-            ("code_execution", self.code_execution),
-            ("task", self.task),
-            ("index", self.index),
-            ("grep", self.grep),
-            ("read", self.read),
-            ("write", self.write),
-            ("web", self.web),
-            ("other", self.other),
-        ]
-    }
-
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        for (name, value) in self.fields() {
-            check(
-                "ui.tool_output_lines",
-                name,
-                value as u64,
-                MIN_TOOL_OUTPUT_LINES as u64,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn get(&self, name: &str) -> usize {
-        match name {
-            "bash" => self.bash,
-            "code_execution" => self.code_execution,
-            "task" => self.task,
-            "index" => self.index,
-            "grep" | "glob" => self.grep,
-            "read" => self.read,
-            "memory" => self.write,
-            name if FILE_WRITE_TOOLS.contains(&name) => self.write,
-            "webfetch" | "websearch" => self.web,
-            _ => self.other,
+    pub fn field_for(tool: &str) -> &'static str {
+        match tool {
+            "bash" => "bash",
+            "code_execution" => "code_execution",
+            "task" => "task",
+            "index" => "index",
+            "grep" | "glob" => "grep",
+            "read" | "list" => "read",
+            "memory" => "write",
+            tool if FILE_WRITE_TOOLS.contains(&tool) => "write",
+            "webfetch" | "websearch" => "web",
+            _ => "other",
         }
     }
 }
@@ -1448,13 +1422,24 @@ impl Default for ToolOutputLines {
     }
 }
 
+/// Only Windows reads this, Unix always runs `bash -c`. There is no `Cmd`
+/// variant because `cmd` is just a program too, one that wants `/C`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShellPreference {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(untagged)]
+    Program(PathBuf),
+}
+
 #[derive(Debug, Clone, ConfigSection, Serialize)]
 #[config(section = "agent")]
 pub struct AgentConfig {
-    #[config(default = DEFAULT_MAX_OUTPUT_BYTES, min = MIN_OUTPUT_BYTES, desc = "Max tool output size (bytes)")]
+    #[config(default = DEFAULT_MAX_OUTPUT_BYTES, min = MIN_OUTPUT_BYTES, desc = "Max bytes of tool output the model sees")]
     pub max_output_bytes: usize,
 
-    #[config(default = DEFAULT_MAX_OUTPUT_LINES, min = MIN_OUTPUT_LINES, desc = "Max tool output lines")]
+    #[config(default = DEFAULT_MAX_OUTPUT_LINES, min = MIN_OUTPUT_LINES, desc = "Max lines of tool output the model sees")]
     pub max_output_lines: usize,
 
     #[config(default = DEFAULT_MAX_CONTINUATION_TURNS, min = MIN_MAX_CONTINUATION_TURNS, desc = "Max automatic continuation turns")]
@@ -1488,12 +1473,34 @@ pub struct AgentConfig {
 
     #[config(
         default = true,
-        desc = "Rewrite bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed"
+        desc = "Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed"
     )]
     pub rtk: bool,
 
+    #[config(
+        default = ShellPreference::Auto,
+        ty = "string",
+        default_doc = "auto",
+        desc = "Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable"
+    )]
+    pub shell: ShellPreference,
+
+    #[config(
+        default = ThinkingDisplay::Summarized,
+        ty = "string",
+        default_doc = "summarized",
+        desc = "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send you short notes between tool calls instead of reasoning summaries, like a reply to a message you queued. Other models stay on `summarized`. If the API refuses `updates`, maki uses `summarized` until restart"
+    )]
+    pub thinking_display: ThinkingDisplay,
+
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
+
+    /// Dollar cap on a session's total spend, subagents and compaction
+    /// included. Checked before each request, so the request that crosses it
+    /// finishes and the next one never starts.
+    #[config(skip, default = "None")]
+    pub max_budget_usd: Option<f64>,
 
     #[config(skip, default = "Vec::new()")]
     pub allowed_tools: Vec<String>,
@@ -1502,6 +1509,12 @@ pub struct AgentConfig {
     /// registers its tool, so its name stays free for another plugin to claim.
     #[config(skip, default = "Vec::new()")]
     pub disabled_tools: Vec<String>,
+
+    /// Which instruction files load, and the per-project overrides. Set from
+    /// the top-level `instructions` table in `into_config`, not from the
+    /// `[agent]` section, because only the global `init.lua` may set them.
+    #[config(skip, default = "InstructionsConfig::default()")]
+    pub instructions: InstructionsConfig,
 }
 
 impl AgentConfig {
@@ -1518,9 +1531,13 @@ impl AgentConfig {
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
             rtk: file.rtk.unwrap_or(true),
+            shell: file.shell.unwrap_or_default(),
+            thinking_display: file.thinking_display.unwrap_or_default(),
             max_turns: None,
+            max_budget_usd: None,
             allowed_tools: Vec::new(),
             disabled_tools: Vec::new(),
+            instructions: InstructionsConfig::default(),
         }
     }
 }
@@ -1916,12 +1933,169 @@ fn expand_home(pattern: &str) -> String {
     }
 }
 
+/// Resolved `instructions` config. Carried on [`AgentConfig`] so every
+/// instruction load sees the same answer.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct InstructionsConfig {
+    /// `None` loads the built-in file list.
+    pub files: Option<Vec<String>>,
+    pub overrides: Vec<ProjectOverride>,
+}
+
+impl InstructionsConfig {
+    pub fn from_file(file: InstructionsFileConfig) -> Result<Self, ConfigError> {
+        let mut resolved = Vec::with_capacity(file.overrides.len());
+        for entry in file.overrides {
+            resolved.push(ProjectOverride {
+                path_matcher: compiled_matcher(entry.path.as_deref(), compile_path_glob)?,
+                remote_matcher: compiled_matcher(entry.remote.as_deref(), compile_remote_glob)?,
+                path: entry.path,
+                remote: entry.remote,
+                files: entry.files,
+            });
+        }
+        Ok(Self {
+            files: file.files,
+            overrides: resolved,
+        })
+    }
+
+    /// Whether any `overrides` entry matches on `remote`, so the caller knows
+    /// it has to read the project's git remotes before resolving.
+    pub fn needs_remotes(&self) -> bool {
+        self.overrides.iter().any(|entry| entry.remote.is_some())
+    }
+
+    /// The file list that applies to the project at `project_root`, whose git
+    /// remotes are `remotes`. The first matching `overrides` entry wins;
+    /// `default` applies when nothing configured does.
+    pub fn resolve_files(
+        &self,
+        project_root: &Path,
+        remotes: &[String],
+        default: &[&str],
+    ) -> Vec<String> {
+        let mut files = self.files.clone();
+        for entry in &self.overrides {
+            if entry.matches(project_root, remotes) {
+                if let Some(entry_files) = &entry.files {
+                    files = Some(entry_files.clone());
+                }
+                break;
+            }
+        }
+        files.unwrap_or_else(|| default.iter().map(|file| file.to_string()).collect())
+    }
+}
+
+/// One `instructions.overrides` entry, with its matchers precompiled at load.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectOverride {
+    pub path: Option<String>,
+    pub remote: Option<String>,
+    pub files: Option<Vec<String>>,
+    #[serde(skip)]
+    path_matcher: Option<GlobMatcher>,
+    #[serde(skip)]
+    remote_matcher: Option<GlobMatcher>,
+}
+
+fn compiled_matcher(
+    pattern: Option<&str>,
+    compile: fn(&str) -> Result<GlobMatcher, globset::Error>,
+) -> Result<Option<GlobMatcher>, ConfigError> {
+    let Some(pattern) = pattern else {
+        return Ok(None);
+    };
+    compile(pattern)
+        .map(Some)
+        .map_err(|source| ConfigError::InvalidOverridePattern {
+            pattern: pattern.to_owned(),
+            source,
+        })
+}
+
+/// `path` patterns name local directories, so `~` expands like
+/// `trust.paths`; `remote` patterns match the normalized URL instead.
+fn compile_path_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+    GlobBuilder::new(&expand_home(pattern))
+        .literal_separator(true)
+        .build()
+        .map(|glob| glob.compile_matcher())
+}
+
+fn compile_remote_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .map(|glob| glob.compile_matcher())
+}
+
+impl ProjectOverride {
+    /// Both matchers must match when both are set; an entry with neither
+    /// matches every project.
+    fn matches(&self, project_root: &Path, remotes: &[String]) -> bool {
+        if let Some(matcher) = &self.path_matcher
+            && !matcher.is_match(project_root)
+        {
+            return false;
+        }
+        if let Some(matcher) = &self.remote_matcher
+            && !remotes
+                .iter()
+                .any(|url| matcher.is_match(normalize_remote_url(url)))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// A remote URL reduced to `host/path`, so a `remote` glob names the project
+/// and not the transport: `https://host/a/b.git`, `ssh://git@host/a/b.git`
+/// and `git@host:a/b.git` all become `host/a/b`.
+fn normalize_remote_url(url: &str) -> String {
+    let mut s = url.trim();
+    let has_scheme = s.contains("://");
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest;
+    }
+    // `user@` goes next: `ssh://git@host/...` and scp-like `git@host:...`
+    if let Some((user, rest)) = s.split_once('@')
+        && !user.contains('/')
+        && (has_scheme || !user.contains(':'))
+    {
+        s = rest;
+    }
+    let mut normalized = s.trim_end_matches('/').to_owned();
+    // What is left is `host/path`, `host:port/path` or scp-like `host:path`.
+    // A drive letter (`C:\...`) is a single character, an intranet host may
+    // have no dot, so only that one stays alone.
+    if let Some((host, rest)) = normalized.split_once(':')
+        && host.len() > 1
+        && !host.contains('/')
+    {
+        match rest.split_once('/') {
+            // `host:port/path`: the port is dropped
+            Some((port, path)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                normalized = format!("{host}/{path}");
+            }
+            // scp-like `host:path`
+            _ => normalized = format!("{host}/{rest}"),
+        }
+    }
+    if let Some(stripped) = normalized.strip_suffix(".git") {
+        normalized = stripped.to_owned();
+    }
+    normalized
+}
+
 /// OpenTelemetry export settings. Every field also has an `OTEL_*` (or
 /// `MAKI_*`) environment variable, which wins over what is set here.
 ///
-/// Fields stay optional: `maki-otel` owns the defaults, resolution and
-/// validation, so the meaning of "unset" is decided in one place.
-#[derive(Deserialize, Debug, Clone, ConfigSection)]
+/// Fields stay optional: `maki-otel` owns the defaults, so the meaning of
+/// "unset" is decided in one place.
+#[derive(Deserialize, Debug, Clone, ConfigSection, Merge)]
 #[serde(default, deny_unknown_fields)]
 #[config(section = "telemetry")]
 pub struct TelemetryConfig {
@@ -1940,24 +2114,24 @@ pub struct TelemetryConfig {
              desc = "Where events go: `otlp`, `console`, `none`, or a comma-separated mix")]
     pub logs_exporter: Option<String>,
 
-    #[config(default = None, ty = "string", default_doc = "-",
+    #[config(default = None, ty = "string", default_doc = "http/json",
              env = "OTEL_EXPORTER_OTLP_PROTOCOL",
-             desc = "OTLP protocol: `grpc`, `http/protobuf`, or `http/json`. Required when an exporter is `otlp`")]
+             desc = "OTLP protocol: `grpc`, `http/protobuf`, or `http/json`")]
     pub protocol: Option<String>,
 
-    #[config(default = None, ty = "string", default_doc = "-",
+    #[config(default = None, ty = "string", default_doc = "http://localhost:4318",
              env = "OTEL_EXPORTER_OTLP_ENDPOINT",
-             desc = "Collector endpoint. HTTP appends `/v1/metrics` and `/v1/logs`")]
+             desc = "Collector endpoint. HTTP appends `/v1/metrics` and `/v1/logs`. The gRPC default is `http://localhost:4317`")]
     pub endpoint: Option<String>,
 
     #[config(default = None, ty = "table", default_doc = "{}",
              env = "OTEL_EXPORTER_OTLP_HEADERS",
-             desc = "Extra headers sent with every export")]
+             desc = "Headers sent with every export")]
     pub headers: Option<BTreeMap<String, String>>,
 
     #[config(default = None, ty = "integer", default_doc = "10000",
              env = "OTEL_EXPORTER_OTLP_TIMEOUT",
-             desc = "Per-export request timeout (ms)")]
+             desc = "Deadline for one export, retries included (ms)")]
     pub timeout_ms: Option<u64>,
 
     #[config(default = None, ty = "string", default_doc = "none",
@@ -1982,7 +2156,7 @@ pub struct TelemetryConfig {
 
     #[config(default = None, ty = "integer", default_doc = "-",
              env = "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
-             desc = "Metrics-only request timeout (ms)")]
+             desc = "Metrics-only export deadline (ms)")]
     pub metrics_timeout_ms: Option<u64>,
 
     #[config(default = None, ty = "string", default_doc = "-",
@@ -2002,7 +2176,7 @@ pub struct TelemetryConfig {
 
     #[config(default = None, ty = "integer", default_doc = "-",
              env = "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT",
-             desc = "Logs-only request timeout (ms)")]
+             desc = "Logs-only export deadline (ms)")]
     pub logs_timeout_ms: Option<u64>,
 
     #[config(default = None, ty = "integer", default_doc = "60000",
@@ -2010,19 +2184,14 @@ pub struct TelemetryConfig {
              desc = "How often metrics are exported (ms)")]
     pub metrics_interval_ms: Option<u64>,
 
-    #[config(default = None, ty = "integer", default_doc = "30000",
-             env = "OTEL_METRIC_EXPORT_TIMEOUT",
-             desc = "Deadline for one metrics export, retries included (ms)")]
-    pub metrics_export_timeout_ms: Option<u64>,
-
-    #[config(default = None, ty = "integer", default_doc = "5000",
+    #[config(default = None, ty = "integer", default_doc = "1000",
              env = "OTEL_LOGS_EXPORT_INTERVAL, OTEL_BLRP_SCHEDULE_DELAY",
              desc = "How often queued events are flushed (ms)")]
     pub logs_interval_ms: Option<u64>,
 
     #[config(default = None, ty = "integer", default_doc = "2048",
              env = "OTEL_BLRP_MAX_QUEUE_SIZE",
-             desc = "Event queue capacity. Events are dropped and counted when it is full")]
+             desc = "Event queue capacity, at most 65536. Events are dropped when it is full")]
     pub logs_max_queue_size: Option<usize>,
 
     #[config(default = None, ty = "integer", default_doc = "512",
@@ -2030,14 +2199,9 @@ pub struct TelemetryConfig {
              desc = "Maximum events per export request")]
     pub logs_max_export_batch_size: Option<usize>,
 
-    #[config(default = None, ty = "integer", default_doc = "30000",
-             env = "OTEL_BLRP_EXPORT_TIMEOUT",
-             desc = "Deadline for one events export, retries included (ms)")]
-    pub logs_export_timeout_ms: Option<u64>,
-
     #[config(default = None, ty = "string", default_doc = "delta",
              env = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
-             desc = "Metric temporality: `delta` or `cumulative`")]
+             desc = "Metric temporality: `cumulative`, `delta` or `lowmemory`")]
     pub metrics_temporality: Option<String>,
 
     #[config(default = None, ty = "string", default_doc = "maki",
@@ -2074,45 +2238,6 @@ pub struct TelemetryConfig {
              env = "MAKI_OTEL_CONTENT_MAX_LENGTH",
              desc = "Character cap on any logged prompt or tool input")]
     pub content_max_length: Option<usize>,
-}
-
-impl TelemetryConfig {
-    fn merge(&mut self, overlay: TelemetryConfig) {
-        merge_option!(
-            self,
-            overlay,
-            enabled,
-            metrics_exporter,
-            logs_exporter,
-            protocol,
-            endpoint,
-            headers,
-            timeout_ms,
-            compression,
-            metrics_protocol,
-            metrics_endpoint,
-            metrics_headers,
-            metrics_timeout_ms,
-            logs_protocol,
-            logs_endpoint,
-            logs_headers,
-            logs_timeout_ms,
-            metrics_interval_ms,
-            metrics_export_timeout_ms,
-            logs_interval_ms,
-            logs_max_queue_size,
-            logs_max_export_batch_size,
-            logs_export_timeout_ms,
-            metrics_temporality,
-            service_name,
-            resource_attributes,
-            metrics_include_session_id,
-            metrics_include_version,
-            log_user_prompts,
-            log_tool_details,
-            content_max_length
-        );
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2185,7 +2310,7 @@ impl PluginsConfig {
 
 impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.ui.validate_all()?;
+        self.ui.validate()?;
         self.agent.validate()?;
         self.provider.validate()?;
         self.storage.validate()?;
@@ -2231,13 +2356,6 @@ pub fn is_valid_server_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_SERVER_NAME_LEN
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Validates the *tool* portion of an MCP qualified name.
-/// Currently identical to `is_valid_wire_name`, but kept distinct
-/// in case MCP tools need different constraints from native wire names.
-fn is_valid_tool_name(name: &str) -> bool {
-    is_valid_wire_name(name)
 }
 
 fn push_mcp_tool_rule(
@@ -2303,7 +2421,7 @@ fn parse_mcp_server_table(
     if !is_valid_server_name(server_name) {
         tracing::warn!(
             server = server_name,
-            "skipping [mcp.{server_name}] — invalid server name; \
+            "skipping [mcp.{server_name}]: invalid server name; \
              must contain only alphanumeric characters and hyphens"
         );
         return;
@@ -2339,16 +2457,6 @@ fn parse_mcp_server_table(
                             }
                         }
                     }
-                    toml::Value::Boolean(true) => {
-                        tracing::warn!(
-                            server = server_name,
-                            key = key.as_str(),
-                            "{key} = true is deprecated — use default = \"{key}\" instead; ignoring"
-                        );
-                    }
-                    toml::Value::Boolean(false) => {
-                        // No-op: explicitly disabled.
-                    }
                     toml::Value::String(s) => {
                         let tool_name = s.as_str();
                         if tool_name == "*" {
@@ -2365,7 +2473,7 @@ fn parse_mcp_server_table(
                             tracing::info!(
                                 server = server_name,
                                 tool = tool_name,
-                                "{key} = \"{tool_name}\" coerced to {key} = [\"{tool_name}\"] — \
+                                "{key} = \"{tool_name}\" coerced to {key} = [\"{tool_name}\"]: \
                                  consider using array syntax"
                             );
                             push_mcp_tool_rule(rules, server_name, tool_name, effect);
@@ -2376,7 +2484,7 @@ fn parse_mcp_server_table(
                             server = server_name,
                             key = key.as_str(),
                             value = ?other,
-                            "unexpected value for [mcp.{server_name}].{key} — \
+                            "unexpected value for [mcp.{server_name}].{key}: \
                              expected array of tool names or default = \"allow\"/\"deny\""
                         );
                     }
@@ -2394,7 +2502,7 @@ fn parse_mcp_server_table(
                     tracing::warn!(
                         server = server_name,
                         value = ?value,
-                        "invalid [mcp.{server_name}].default value — expected \"allow\", \"deny\", or \"prompt\""
+                        "invalid [mcp.{server_name}].default value: expected \"allow\", \"deny\", or \"prompt\""
                     );
                 }
             }
@@ -2403,14 +2511,14 @@ fn parse_mcp_server_table(
                     tracing::warn!(
                         server = server_name,
                         key = other,
-                        "unknown key [mcp.{server_name}.{other}] — server names cannot \
+                        "unknown key [mcp.{server_name}.{other}]: server names cannot \
                          contain dots; use [mcp.{other}] instead if this is a server name"
                     );
                 } else {
                     tracing::warn!(
                         server = server_name,
                         key = other,
-                        "unknown key in [mcp.{server_name}] — ignored"
+                        "unknown key in [mcp.{server_name}]: ignored"
                     );
                 }
             }
@@ -2436,7 +2544,7 @@ fn build_permissions(
             if matches!(key, ToolKey::Wildcard) {
                 tracing::warn!(
                     tool = tool,
-                    "ignoring [\"*\"].default — use the top-level `default` field instead \
+                    "ignoring [\"*\"].default: use the top-level `default` field instead \
                      for global fallback behavior"
                 );
             } else {
@@ -2455,7 +2563,7 @@ fn build_permissions(
             if matches!(key, ToolKey::Wildcard) {
                 tracing::warn!(
                     tool = tool,
-                    "ignoring project [\"*\"].default — use the top-level `default` field instead"
+                    "ignoring project [\"*\"].default: use the top-level `default` field instead"
                 );
             } else {
                 tool_defaults.insert(key, d);
@@ -2532,28 +2640,23 @@ fn collect_env_vars(path: &Path, vars: &mut HashMap<String, String>) {
 }
 
 pub fn load_permissions(project_config: &ProjectConfig) -> PermissionsConfig {
-    load_permissions_inner(&paths::config_search_dirs(), project_config)
+    load_permissions_inner(paths::config_dir().ok().as_deref(), project_config)
 }
 
 fn load_permissions_inner(
-    global_dirs: &[PathBuf],
+    global_dir: Option<&Path>,
     project_config: &ProjectConfig,
 ) -> PermissionsConfig {
-    let mut global_perms = PermissionsFileConfig::default();
-    for dir in global_dirs {
-        if let Some(p) = read_permissions_file(&dir.join(PERMISSIONS_FILE), true) {
-            global_perms = p;
-        }
-    }
+    let global_perms = global_dir
+        .and_then(|dir| read_permissions_file(&dir.join(PERMISSIONS_FILE)))
+        .unwrap_or_default();
 
     // The one deliberate exception to the gate: read at any trust level so a
     // repository can narrow the agent inside it, then stripped down to its deny
     // scopes when nobody vouched for the folder.
-    let mut project_perms = read_permissions_file(
-        &project_config.project_file(GatedFile::Permissions),
-        project_config.is_trusted(),
-    )
-    .unwrap_or_default();
+    let mut project_perms =
+        read_permissions_file(&project_config.project_file(GatedFile::Permissions))
+            .unwrap_or_default();
     if !project_config.is_trusted() {
         project_perms.restrict_to_deny_scopes();
     }
@@ -2561,167 +2664,8 @@ fn load_permissions_inner(
     build_permissions(global_perms, project_perms)
 }
 
-fn migrate_mcp_entry(
-    doc: &mut toml_edit::DocumentMut,
-    server_name: &str,
-    tool_name: &str,
-    item: &toml_edit::Item,
-) {
-    // Old format: ["mcp:server__tool"] with booleans or scope-string arrays.
-    // New format: [mcp.server] allow = ["tool_name"]. Old scope strings were
-    // dead code (MCP scopes are always wildcarded), so only the effect survives.
-    let mut push = |effect_key: &str| {
-        let res = child_table(doc.as_table_mut(), "mcp")
-            .and_then(|mcp| child_table(mcp, server_name))
-            .and_then(|server| push_unique(server, effect_key, tool_name));
-        if let Err(e) = res {
-            warn!(
-                server = server_name,
-                tool = tool_name,
-                error = %e,
-                "skipping MCP entry migration"
-            );
-        }
-    };
-
-    // Bare boolean: old format like [mcp]\ndeepwiki__search = true
-    // means "allow this tool".
-    if let Some(b) = item.as_bool() {
-        if b {
-            push("allow");
-        }
-        return;
-    }
-
-    if let Some(old_table) = item.as_table() {
-        for (key, value) in old_table.iter() {
-            match key {
-                "allow" | "deny" => {
-                    if value.as_bool() == Some(true) || value.as_array().is_some() {
-                        push(key);
-                    }
-                }
-                _ => {
-                    warn!(
-                        key,
-                        server = server_name,
-                        tool = tool_name,
-                        "dropping unknown key in old MCP entry during migration"
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Migrates old permission formats and returns the (possibly rewritten)
-/// file content. The rewrite to disk is best-effort: loading uses the
-/// migrated content even when the write fails.
-///
-/// `persist` is off for an untrusted project: its deny rules still apply, but
-/// declining to trust a repository must not leave Maki editing files in it.
-fn migrate_permissions_file(path: &Path, persist: bool) -> Option<String> {
+fn read_permissions_file(path: &Path) -> Option<PermissionsFileConfig> {
     let content = fs::read_to_string(path).ok()?;
-    let Ok(mut doc) = content.parse::<toml_edit::DocumentMut>() else {
-        return Some(content);
-    };
-    let mut migrated = false;
-
-    if let Some(item) = doc.remove("allow_all") {
-        migrated = true;
-        if item.as_bool() == Some(true) {
-            doc.insert("default", toml_edit::value("allow"));
-        }
-    }
-
-    // Migrate flat MCP keys: "mcp:server__tool" → [mcp.server]
-    // Two TOML representations to handle:
-    // 1. Quoted keys: ["mcp:server__tool"] → flat top-level key
-    // 2. Bare keys: [mcp:server__tool] → nested "mcp" → {"server__tool": ...}
-
-    // Path 1: Flat quoted keys starting with "mcp:" containing "__"
-    let flat_old_keys: Vec<String> = doc
-        .iter()
-        .filter_map(|(k, _)| {
-            k.strip_prefix("mcp:")
-                .and_then(|rest| rest.contains("__").then(|| k.to_string()))
-        })
-        .collect();
-
-    for old_key in flat_old_keys {
-        if let Some(item) = doc.remove(&old_key) {
-            let rest = &old_key[4..]; // strip "mcp:"
-            if let Some((server, tool)) = rest.split_once("__") {
-                if !is_valid_server_name(server) || !is_valid_tool_name(tool) {
-                    tracing::error!(
-                        key = old_key.as_str(),
-                        server = server,
-                        tool = tool,
-                        "SECURITY: skipping migration of malformed MCP key — \
-                         rules for this tool will not be restored"
-                    );
-                    continue;
-                }
-                migrate_mcp_entry(&mut doc, server, tool, &item);
-                migrated = true;
-            }
-        }
-    }
-
-    // Path 2: Nested "mcp" sub-table (bare key mcp: created nesting)
-    let nested_old_entries: Vec<(String, String, toml_edit::Item)> = {
-        let mut entries = Vec::new();
-        if let Some(toml_edit::Item::Table(mcp_table)) = doc.get("mcp") {
-            for (key, _) in mcp_table.iter() {
-                if key.contains("__")
-                    && let Some((server, tool)) = key.split_once("__")
-                {
-                    let item = mcp_table.get(key).cloned();
-                    if let Some(item) = item {
-                        entries.push((server.to_string(), tool.to_string(), item));
-                    }
-                }
-            }
-        }
-        entries
-    };
-
-    for (server_name, tool_name, item) in nested_old_entries {
-        if !is_valid_server_name(&server_name) || !is_valid_tool_name(&tool_name) {
-            tracing::error!(
-                server = server_name.as_str(),
-                tool = &*tool_name,
-                "SECURITY: skipping migration of malformed nested MCP key — \
-                 rules for this tool will not be restored"
-            );
-            continue;
-        }
-        if let Some(toml_edit::Item::Table(mcp_table)) = doc.get_mut("mcp") {
-            mcp_table.remove(&format!("{server_name}__{tool_name}"));
-        }
-        migrate_mcp_entry(&mut doc, &server_name, &tool_name, &item);
-        migrated = true;
-    }
-
-    // Clean up the now-empty "mcp" parent table if it has no children
-    if let Some(toml_edit::Item::Table(mcp_table)) = doc.get("mcp")
-        && mcp_table.is_empty()
-    {
-        doc.remove("mcp");
-    }
-
-    if !migrated {
-        return Some(content);
-    }
-    let new_content = doc.to_string();
-    if persist && let Err(e) = maki_storage::atomic_write(path, new_content.as_bytes()) {
-        warn!(path = %path.display(), error = %e, "failed to persist migrated permissions file");
-    }
-    Some(new_content)
-}
-
-fn read_permissions_file(path: &Path, persist_migration: bool) -> Option<PermissionsFileConfig> {
-    let content = migrate_permissions_file(path, persist_migration)?;
     match toml::from_str(&content) {
         Ok(p) => Some(p),
         Err(e) => {
@@ -2741,7 +2685,7 @@ pub fn append_permission_rule(
     effect: Effect,
     target: &PermissionTarget,
 ) -> Result<(), String> {
-    let dir = paths::config_search_dirs().into_iter().last();
+    let dir = paths::config_dir().ok();
     append_permission_rule_with_global(tool, scope, effect, target, dir)
 }
 
@@ -2752,6 +2696,9 @@ fn append_permission_rule_with_global(
     target: &PermissionTarget,
     global: Option<PathBuf>,
 ) -> Result<(), String> {
+    let _write = PERMISSION_WRITE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     match target {
         PermissionTarget::Global => append_global_permission(tool, scope, effect, global),
         PermissionTarget::Project(project_config) => {
@@ -2767,7 +2714,7 @@ fn append_global_permission(
     global: Option<PathBuf>,
 ) -> Result<(), String> {
     let path = global
-        .ok_or_else(|| "cannot determine home directory".to_string())?
+        .ok_or_else(|| "cannot determine config directory".to_string())?
         .join(PERMISSIONS_FILE);
     let content = std::fs::read_to_string(&path).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = content
@@ -2856,6 +2803,7 @@ fn insert_permission_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::TrustMode;
     use maki_storage::StateDir;
     use maki_storage::sessions::Effort;
     use maki_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
@@ -2873,6 +2821,11 @@ mod tests {
     const EXAMPLE_HOST: &str = "example.com";
     const PINNED_PORT: u16 = 7777;
     const OTHER_PORT: u16 = 8443;
+
+    /// `--trust`, the grant that reads and writes no state directory.
+    fn session_trusted(root: &Path) -> ProjectConfig {
+        project::resolve_noninteractive(root, TrustMode::Session).project_config
+    }
 
     #[test_case(EXAMPLE_HOST, EXAMPLE_HOST, true ; "exact")]
     #[test_case("api.example.com", EXAMPLE_HOST, false ; "exact_rejects_subdomain")]
@@ -2970,6 +2923,13 @@ mod tests {
         assert!(serde_json::from_str::<CompactionBuffer>(json).is_err());
     }
 
+    #[test_case("\"auto\"", ShellPreference::Auto ; "auto")]
+    #[test_case(r#""C:\\Git\\bin\\bash.exe""#, ShellPreference::Program(PathBuf::from(r"C:\Git\bin\bash.exe")) ; "path")]
+    fn shell_preference_deserializes(json: &str, expected: ShellPreference) {
+        let parsed: ShellPreference = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed, expected);
+    }
+
     #[test_case(CompactionBuffer::Tokens(10_000), 64_000, 10_000 ; "tokens_ignore_window")]
     #[test_case(CompactionBuffer::Percent(20), 64_000, 12_800 ; "percent_of_window")]
     fn compaction_buffer_resolves(buffer: CompactionBuffer, window: u32, expected: u32) {
@@ -3007,6 +2967,7 @@ mod tests {
     #[test_case("auto", NotificationMethod::Auto ; "auto")]
     #[test_case("osc9", NotificationMethod::Osc9 ; "osc9")]
     #[test_case("bell", NotificationMethod::Bell ; "bell")]
+    #[test_case("notify", NotificationMethod::Notify ; "notify")]
     #[test_case("off", NotificationMethod::Off ; "off")]
     fn notifications_deserialize(value: &str, expected: NotificationMethod) {
         let raw: RawConfig =
@@ -3018,6 +2979,22 @@ mod tests {
     fn notifications_reject_unknown_value() {
         let result: Result<RawConfig, _> = toml::from_str("[ui]\nnotifications = \"desktop\"\n");
         assert!(result.is_err());
+    }
+
+    #[test_case("theme = \"dracula\"", "dracula", "dracula", false ; "name_is_both")]
+    #[test_case("theme = { light = \"catppuccin_latte\", dark = \"catppuccin_macchiato\" }", "catppuccin_latte", "catppuccin_macchiato", true ; "pair")]
+    #[test_case("theme = { light = \"dracula\", dark = \"dracula\" }", "dracula", "dracula", false ; "same_pair")]
+    fn theme_deserialize(line: &str, light: &str, dark: &str, follows: bool) {
+        let raw: RawConfig = toml::from_str(&format!("[ui]\n{line}\n")).unwrap();
+        let theme = raw.into_config(&[]).unwrap().ui.theme.unwrap();
+        assert_eq!((theme.name(true), theme.name(false)), (light, dark));
+        assert_eq!(theme.follows_background(), follows);
+    }
+
+    #[test_case("theme = { light = \"a\" }" ; "missing_dark")]
+    #[test_case("theme = { light = \"a\", dark = \"b\", auto = \"c\" }" ; "unknown_key")]
+    fn theme_rejects_bad_pair(line: &str) {
+        assert!(toml::from_str::<RawConfig>(&format!("[ui]\n{line}\n")).is_err());
     }
 
     #[test]
@@ -3357,6 +3334,200 @@ mod tests {
         assert_eq!(policy.matched_pattern(Path::new(ABSOLUTE_PATH)), None);
     }
 
+    fn instructions_config(
+        files: Option<Vec<String>>,
+        overrides: Vec<ProjectOverrideFileConfig>,
+    ) -> InstructionsConfig {
+        InstructionsConfig::from_file(InstructionsFileConfig { files, overrides })
+            .expect("valid patterns")
+    }
+
+    #[test_case("https://github.com/example/repo.git", "github.com/example/repo" ; "https_strips_scheme_and_git_suffix")]
+    #[test_case("git@github.com:example/repo.git", "github.com/example/repo" ; "scp_like_strips_user_and_git_suffix")]
+    #[test_case("ssh://git@github.com/example/repo.git", "github.com/example/repo" ; "ssh_strips_scheme_user_and_git_suffix")]
+    #[test_case("https://oauth2:TOKEN@github.com/example/repo.git", "github.com/example/repo" ; "token_userinfo_strips_scheme_user_and_git_suffix")]
+    #[test_case("ssh://git@github.com:2222/example/repo.git", "github.com/example/repo" ; "ssh_port_is_dropped")]
+    #[test_case("git://github.com/tontinton/maki", "github.com/tontinton/maki" ; "git_scheme_without_suffix")]
+    #[test_case("https://github.com/tontinton/maki/", "github.com/tontinton/maki" ; "trailing_slash_is_dropped")]
+    #[test_case("https://github.com/tontinton/maki.git/", "github.com/tontinton/maki" ; "trailing_slash_after_git_suffix")]
+    #[test_case("git@localhost:repo.git", "localhost/repo" ; "dotless_host_normalizes_scp_like")]
+    #[test_case("ssh://git@localhost:29418/x.git", "localhost/x" ; "dotless_host_drops_port")]
+    #[test_case("/home/user/src/repo", "/home/user/src/repo" ; "local_path_is_left_alone")]
+    #[test_case("C:\\Users\\repo", "C:\\Users\\repo" ; "drive_letter_is_left_alone")]
+    fn remote_urls_normalize_to_host_and_path(url: &str, expected: &str) {
+        assert_eq!(normalize_remote_url(url), expected);
+    }
+
+    const DEFAULT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
+
+    #[test]
+    fn resolve_files_defaults_to_the_builtin_list() {
+        let config = instructions_config(None, Vec::new());
+        assert_eq!(
+            config.resolve_files(Path::new("/workspace"), &[], DEFAULT_FILES),
+            ["AGENTS.md", "CLAUDE.md"]
+        );
+    }
+
+    #[test]
+    fn resolve_files_global_list_replaces_the_default() {
+        let config = instructions_config(Some(vec!["CLAUDE.md".into()]), Vec::new());
+        assert_eq!(
+            config.resolve_files(Path::new("/workspace"), &[], DEFAULT_FILES),
+            ["CLAUDE.md"]
+        );
+    }
+
+    #[test]
+    fn resolve_files_empty_global_list_loads_nothing() {
+        let config = instructions_config(Some(Vec::new()), Vec::new());
+        assert!(
+            config
+                .resolve_files(Path::new("/workspace"), &[], DEFAULT_FILES)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_files_first_matching_project_entry_wins() {
+        let config = instructions_config(
+            Some(vec!["CLAUDE.md".into()]),
+            vec![
+                ProjectOverrideFileConfig {
+                    path: Some("/other/*".into()),
+                    ..Default::default()
+                },
+                ProjectOverrideFileConfig {
+                    path: Some("/workspace".into()),
+                    files: Some(Vec::new()),
+                    ..Default::default()
+                },
+                ProjectOverrideFileConfig {
+                    path: Some("/workspace".into()),
+                    files: Some(vec!["GEMINI.md".into()]),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert!(
+            config
+                .resolve_files(Path::new("/workspace"), &[], DEFAULT_FILES)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_files_matching_entry_without_files_inherits_the_global_list() {
+        let config = instructions_config(
+            Some(vec!["CLAUDE.md".into()]),
+            vec![ProjectOverrideFileConfig {
+                path: Some("/workspace".into()),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            config.resolve_files(Path::new("/workspace"), &[], DEFAULT_FILES),
+            ["CLAUDE.md"]
+        );
+    }
+
+    #[test]
+    fn resolve_files_matches_a_project_by_remote() {
+        let config = instructions_config(
+            None,
+            vec![ProjectOverrideFileConfig {
+                remote: Some("github.com/example/*".into()),
+                files: Some(Vec::new()),
+                ..Default::default()
+            }],
+        );
+        let remotes = ["git@github.com:example/repo.git".to_owned()];
+        assert!(
+            config
+                .resolve_files(Path::new("/workspace"), &remotes, DEFAULT_FILES)
+                .is_empty()
+        );
+        let other = ["https://github.com/tontinton/maki.git".to_owned()];
+        assert_eq!(
+            config.resolve_files(Path::new("/workspace"), &other, DEFAULT_FILES),
+            ["AGENTS.md", "CLAUDE.md"]
+        );
+    }
+
+    #[test]
+    fn resolve_files_needs_remotes_only_when_a_remote_matcher_is_set() {
+        let by_path = instructions_config(
+            None,
+            vec![ProjectOverrideFileConfig {
+                path: Some("/workspace".into()),
+                ..Default::default()
+            }],
+        );
+        assert!(!by_path.needs_remotes());
+        let by_remote = instructions_config(
+            None,
+            vec![ProjectOverrideFileConfig {
+                remote: Some("github.com/*".into()),
+                ..Default::default()
+            }],
+        );
+        assert!(by_remote.needs_remotes());
+    }
+
+    #[test_case(Some(BROKEN_GLOB), None ; "path_glob_is_a_config_error")]
+    #[test_case(None, Some(BROKEN_GLOB) ; "remote_glob_is_a_config_error")]
+    fn invalid_project_pattern_is_a_config_error(path: Option<&str>, remote: Option<&str>) {
+        let result = RawConfig {
+            instructions: InstructionsFileConfig {
+                overrides: vec![ProjectOverrideFileConfig {
+                    path: path.map(str::to_owned),
+                    remote: remote.map(str::to_owned),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .into_config(&[]);
+
+        assert!(matches!(
+            result,
+            Err(ConfigError::InvalidOverridePattern { pattern, .. }) if pattern == BROKEN_GLOB
+        ));
+    }
+
+    #[test]
+    fn instructions_merge_and_overrides_replace() {
+        let mut base = RawConfig {
+            instructions: InstructionsFileConfig {
+                files: Some(vec!["AGENTS.md".into()]),
+                overrides: vec![ProjectOverrideFileConfig {
+                    path: Some("/base".into()),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        };
+        base.merge(RawConfig {
+            instructions: InstructionsFileConfig {
+                files: Some(vec!["CLAUDE.md".into()]),
+                overrides: vec![ProjectOverrideFileConfig {
+                    path: Some("/overlay".into()),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        });
+
+        let agent = base.into_config(&[]).unwrap().agent;
+        assert_eq!(agent.instructions.files, Some(vec!["CLAUDE.md".to_owned()]));
+        assert_eq!(agent.instructions.overrides.len(), 1);
+        assert_eq!(
+            agent.instructions.overrides[0].path.as_deref(),
+            Some("/overlay")
+        );
+    }
+
     #[test]
     fn merge_always_flags_overlay_wins() {
         let mut base = RawConfig {
@@ -3543,10 +3714,7 @@ mod tests {
              [bash]\nallow = [\n    \"cargo *\",\n]\ndeny = [\n    \"rm -rf *\",\n]\n",
         );
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.default, DefaultEffect::Allow);
         assert_eq!(perms.rules.len(), 2);
         assert_eq!(perms.rules[0].effect, Effect::Deny);
@@ -3571,10 +3739,7 @@ mod tests {
              [write]\ndeny = [\"/etc/*\"]\n",
         );
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.default, DefaultEffect::Prompt);
         assert_eq!(perms.rules.len(), 4);
 
@@ -3596,37 +3761,6 @@ mod tests {
         assert_eq!(allow_rules.len(), 2);
         assert_eq!(allow_rules[0].tool, ToolKey::native("bash"));
         assert_eq!(allow_rules[1].tool, ToolKey::native("read"));
-    }
-
-    #[test_case(false ; "untrusted_project_file_is_left_alone")]
-    #[test_case(true ; "trusted_project_file_is_migrated")]
-    fn legacy_project_permissions_migrate_only_when_trusted(trusted: bool) {
-        const LEGACY_KEY: &str = "allow_all";
-        const DENY_SCOPE: &str = "rm -rf *";
-
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        let legacy = format!("{LEGACY_KEY} = true\n\n[bash]\ndeny = [\"{DENY_SCOPE}\"]\n");
-        write_project_permissions(dir.path(), &legacy);
-
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::discover(dir.path()).with_trust(trusted),
-        );
-
-        assert!(perms.rules.iter().any(|rule| {
-            rule.tool == ToolKey::native("bash")
-                && rule.effect == Effect::Deny
-                && rule.scope.as_deref() == Some(DENY_SCOPE)
-        }));
-
-        let on_disk =
-            fs::read_to_string(dir.path().join(PROJECT_DIR).join(PERMISSIONS_FILE)).unwrap();
-        if trusted {
-            assert!(!on_disk.contains(LEGACY_KEY));
-        } else {
-            assert_eq!(on_disk, legacy);
-        }
     }
 
     /// An untrusted repository may only narrow the agent: deny scopes survive,
@@ -3657,7 +3791,7 @@ mod tests {
         );
 
         let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
+            Some(&global),
             &ProjectConfig::discover(dir.path()).with_trust(trusted),
         );
 
@@ -3702,10 +3836,7 @@ mod tests {
             ),
         );
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::discover(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &ProjectConfig::discover(dir.path()));
 
         assert_eq!(perms.default, DefaultEffect::Prompt);
         assert!(perms.tool_defaults.is_empty());
@@ -3723,10 +3854,7 @@ mod tests {
         );
         write_project_permissions(dir.path(), &format!("[bash]\ndeny = [\"{SCOPE}\"]\n"));
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::discover(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &ProjectConfig::discover(dir.path()));
         assert_eq!(perms.default, DefaultEffect::Allow);
         let scoped: Vec<_> = perms
             .rules
@@ -3760,7 +3888,7 @@ mod tests {
         fs::write(linked.join(".git"), GIT_FILE_POINTER).unwrap();
         let global = global_config_dir(container.path());
 
-        let permissions = load_permissions_inner(&[global], &ProjectConfig::for_project(&linked));
+        let permissions = load_permissions_inner(Some(&global), &session_trusted(&linked));
 
         let scopes = permissions
             .rules
@@ -3846,10 +3974,7 @@ mod tests {
         fs::create_dir_all(&maki_dir).unwrap();
         fs::write(maki_dir.join("permissions.toml"), "default = \"allow\"\n").unwrap();
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.default, DefaultEffect::Prompt);
     }
 
@@ -3909,10 +4034,7 @@ mod tests {
     fn no_permissions_file_returns_defaults() {
         let dir = TempDir::new().unwrap();
         let global = global_config_dir(dir.path());
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.default, DefaultEffect::Prompt);
         assert!(perms.rules.is_empty());
     }
@@ -3926,10 +4048,7 @@ mod tests {
             "[bash]\nallow = [\"git *\"]\ndeny = [\"rm *\"]\n",
         );
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.rules[0].effect, Effect::Deny);
         assert_eq!(perms.rules[1].effect, Effect::Allow);
     }
@@ -3940,10 +4059,7 @@ mod tests {
         let global = global_config_dir(dir.path());
         write_global_permissions(dir.path(), "default = \"deny\"\n");
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.default, DefaultEffect::Deny);
     }
 
@@ -3956,10 +4072,7 @@ mod tests {
             "default = \"deny\"\n\n[bash]\ndefault = \"allow\"\nallow = [\"cargo *\"]\n",
         );
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.default, DefaultEffect::Deny);
         assert_eq!(
             perms.tool_defaults.get(&ToolKey::native("bash")).copied(),
@@ -3980,51 +4093,11 @@ mod tests {
         )
         .unwrap();
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(
             perms.tool_defaults.get(&ToolKey::native("bash")).copied(),
             Some(DefaultEffect::Deny)
         );
-    }
-
-    #[test]
-    fn permissions_allow_all_migrated() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "allow_all = true\n\n[bash]\nallow = [\"cargo *\"]\n",
-        );
-
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
-        assert_eq!(perms.default, DefaultEffect::Allow);
-
-        let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
-        assert!(!content.contains("allow_all"));
-        assert!(content.contains("default = \"allow\""));
-    }
-
-    #[test]
-    fn permissions_allow_all_false_migrated_removed() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), "allow_all = false\n");
-
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
-        assert_eq!(perms.default, DefaultEffect::Prompt);
-
-        let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
-        assert!(!content.contains("allow_all"));
-        assert!(!content.contains("default"));
     }
 
     #[test]
@@ -4035,10 +4108,7 @@ mod tests {
         fs::create_dir_all(&maki_dir).unwrap();
         fs::write(maki_dir.join("permissions.toml"), "default = \"deny\"\n").unwrap();
 
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.default, DefaultEffect::Deny);
     }
 
@@ -4192,23 +4262,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn show_thinking_deserializes_true() {
-        let raw: RawConfig = toml::from_str("[ui]\nshow_thinking = true\n").unwrap();
-        assert!(raw.ui.show_thinking.unwrap());
+    #[test_case(-1 => ThinkingLines::Never ; "minus_one_never_collapses")]
+    #[test_case(0 => ThinkingLines::Tail(0) ; "zero_is_header_only")]
+    #[test_case(5 => ThinkingLines::Tail(5) ; "positive_is_a_row_count")]
+    fn thinking_lines_deserializes(value: i64) -> ThinkingLines {
+        let raw: RawConfig = toml::from_str(&format!("[ui]\nthinking_lines = {value}\n")).unwrap();
+        raw.into_config(&[]).unwrap().ui.thinking_lines
     }
 
     #[test]
-    fn show_thinking_deserializes_false() {
-        let raw: RawConfig = toml::from_str("[ui]\nshow_thinking = false\n").unwrap();
-        assert!(!raw.ui.show_thinking.unwrap());
-    }
-
-    #[test]
-    fn show_thinking_missing_defaults_true() {
-        let raw: RawConfig = toml::from_str("").unwrap();
-        let config = raw.into_config(&[]).unwrap();
-        assert!(config.ui.show_thinking);
+    fn thinking_lines_rejects_below_minus_one() {
+        let err = toml::from_str::<RawConfig>("[ui]\nthinking_lines = -2\n").unwrap_err();
+        assert!(err.to_string().contains(THINKING_LINES_RANGE), "got: {err}");
     }
 
     #[test]
@@ -4225,6 +4290,7 @@ mod tests {
     #[test_case("agent = { bash_timeout_secs = 60 }\n" ; "moved_bash_timeout")]
     #[test_case("agent = { search_result_limit = 50 }\n" ; "moved_search_limit")]
     #[test_case("[index]\nmax_file_size_mb = 4\n" ; "removed_index_section")]
+    #[test_case("[telemetry]\nmetrics_export_timeout_ms = 5000\n" ; "removed_telemetry_timeout")]
     fn deny_unknown_fields_rejects(toml_str: &str) {
         let result: Result<RawConfig, _> = toml::from_str(toml_str);
         assert!(
@@ -4261,10 +4327,10 @@ mod tests {
         )
         .unwrap();
         let config = raw.into_config(&[]).unwrap();
-        assert!(config.plugins.names.contains(&"bash".to_string()));
-        assert!(!config.plugins.names.contains(&"websearch".to_string()));
+        assert!(config.plugins.names.iter().any(|name| name == "bash"));
+        assert!(!config.plugins.names.iter().any(|name| name == "websearch"));
         assert!(
-            config.plugins.names.contains(&"index".to_string()),
+            config.plugins.names.iter().any(|name| name == "index"),
             "untouched builtin stays"
         );
         assert_eq!(
@@ -4295,19 +4361,19 @@ mod tests {
 
         let plugins = PluginsConfig::from_plugins(entries);
         assert!(
-            !plugins.names.contains(&"websearch".to_string()),
+            !plugins.names.iter().any(|name| name == "websearch"),
             "disabled builtin removed"
         );
         assert!(
-            plugins.names.contains(&"index".to_string()),
+            plugins.names.iter().any(|name| name == "index"),
             "untouched builtin stays"
         );
         assert!(
-            plugins.names.contains(&"bash".to_string()),
+            plugins.names.iter().any(|name| name == "bash"),
             "bash is a default builtin"
         );
         assert!(
-            !plugins.names.contains(&"custom_tool".to_string()),
+            !plugins.names.iter().any(|name| name == "custom_tool"),
             "enabled=None non-default ignored"
         );
 
@@ -4363,48 +4429,6 @@ mod tests {
                 "DEFAULT_BUILTINS not sorted: {:?} >= {:?}",
                 pair[0],
                 pair[1]
-            );
-        }
-    }
-
-    /// A name in both lists would be on by default and documented as opt-in,
-    /// and the two answers are given by different code paths.
-    #[test]
-    fn optional_builtins_are_not_also_defaults() {
-        for name in OPTIONAL_BUILTINS {
-            assert!(
-                !DEFAULT_BUILTINS.contains(name),
-                "{name} is both a default and an opt-in builtin"
-            );
-        }
-    }
-
-    /// The point of shipping one off by default: naming it in a config is
-    /// accepted, and it stays off until that config says `enabled = true`.
-    #[test]
-    fn an_optional_builtin_loads_only_when_a_config_asks_for_it() {
-        let name = OPTIONAL_BUILTINS[0];
-        let off: RawConfig = toml::from_str(&format!("[plugins.{name}]\n")).unwrap();
-        let off = off.into_config(&[]).expect("naming it is not an error");
-        assert!(!off.plugins.names.iter().any(|n| n == name));
-
-        let on: RawConfig = toml::from_str(&format!("[plugins.{name}]\nenabled = true\n")).unwrap();
-        let on = on.into_config(&[]).unwrap();
-        assert!(on.plugins.names.iter().any(|n| n == name));
-    }
-
-    #[test]
-    fn removed_sub_tool_tables_error() {
-        for &tool in EDIT_SUB_TOOLS {
-            let raw: RawConfig = toml::from_str(&format!("[plugins.{tool}]\n")).unwrap();
-            let Err(err) = raw.into_config(&[]) else {
-                panic!("plugins.{tool} should be rejected");
-            };
-            let msg = err.to_string();
-            assert!(
-                msg.contains(&format!("plugins.{tool} was removed"))
-                    && msg.contains("plugins.edit = {"),
-                "error should point at plugins.edit, got: {msg}"
             );
         }
     }
@@ -4486,23 +4510,11 @@ mod tests {
         let raw: RawConfig =
             toml::from_str("[plugins.bash]\nenabled = false\ntimeout_secs = 180\n").unwrap();
         let config = raw.into_config(&[]).unwrap();
-        assert!(!config.plugins.names.contains(&"bash".to_string()));
+        assert!(!config.plugins.names.iter().any(|name| name == "bash"));
         assert_eq!(
             config.plugins.opts["bash"]["timeout_secs"],
             serde_json::json!(180),
             "opts survive for when the plugin is re-enabled"
-        );
-    }
-
-    #[test]
-    fn renamed_tools_table_errors() {
-        let raw: RawConfig = toml::from_str("[tools.bash]\nenabled = true\n").unwrap();
-        let Err(err) = raw.into_config(&[]) else {
-            panic!("old tools table should be rejected");
-        };
-        assert!(
-            err.to_string().contains("renamed to `plugins`"),
-            "got: {err}"
         );
     }
 
@@ -4530,10 +4542,7 @@ mod tests {
             dir.path(),
             "[mcp.deepwiki]\nallow = [\"search\", \"fetch\"]\n",
         );
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.rules.len(), 2);
         assert!(perms.rules.iter().any(|r| r.tool
             == ToolKey::McpTool {
@@ -4550,70 +4559,11 @@ mod tests {
     }
 
     #[test]
-    fn permissions_mcp_server_wide_allow_true_ignored() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), "[mcp.deepwiki]\nallow = true\n");
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
-        assert_eq!(perms.rules.len(), 0, "no rules generated");
-        assert!(
-            !perms.tool_defaults.contains_key(&ToolKey::McpServer {
-                server: "deepwiki".into()
-            }),
-            "allow = true is deprecated and ignored — no default injected"
-        );
-    }
-
-    #[test]
-    fn permissions_mcp_deny_true_ignored() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), "[mcp.server]\ndeny = true\n");
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
-        assert!(
-            !perms.tool_defaults.contains_key(&ToolKey::McpServer {
-                server: "server".into()
-            }),
-            "deny = true is deprecated and ignored — no default injected"
-        );
-    }
-
-    #[test]
-    fn explicit_default_preserved_with_deprecated_deny_true() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "[mcp.server]\ndefault = \"allow\"\ndeny = true\n",
-        );
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
-        assert_eq!(
-            perms.tool_defaults.get(&ToolKey::McpServer {
-                server: "server".into()
-            }),
-            Some(&DefaultEffect::Allow),
-            "explicit default still works; deprecated deny = true is ignored"
-        );
-    }
-
-    #[test]
     fn permissions_mcp_deny_rules() {
         let dir = TempDir::new().unwrap();
         let global = global_config_dir(dir.path());
         write_global_permissions(dir.path(), "[mcp.github]\ndeny = [\"admin_delete\"]\n");
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.rules.len(), 1);
         assert_eq!(
             perms.rules[0].tool,
@@ -4630,10 +4580,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let global = global_config_dir(dir.path());
         write_global_permissions(dir.path(), "[mcp.myserver]\nallow = [\"web.search\"]\n");
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(perms.rules.len(), 0, "dotted tool name should be rejected");
     }
 
@@ -4645,10 +4592,7 @@ mod tests {
             dir.path(),
             "default = \"deny\"\n\n[mcp.exa]\ndefault = \"allow\"\n",
         );
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(
             perms.tool_defaults.get(&ToolKey::McpServer {
                 server: "exa".into()
@@ -4666,10 +4610,7 @@ mod tests {
             dir.path(),
             "[mcp.exa]\ndefault = \"prompt\"\nallow = [\"search\"]\n",
         );
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert_eq!(
             perms.tool_defaults.get(&ToolKey::McpServer {
                 server: "exa".into()
@@ -4688,105 +4629,13 @@ mod tests {
     }
 
     #[test]
-    fn migrate_mcp_old_flat_keys() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        // Old maki format used quoted TOML keys for mcp:server__tool
-        fs::write(
-            global.join("permissions.toml"),
-            "[\"mcp:deepwiki__search\"]\nallow = true\n\
-             [\"mcp:github__issue\"]\nallow = [\"read\"]\n",
-        )
-        .unwrap();
-
-        let _perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
-
-        let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
-        assert!(content.contains("[mcp.deepwiki]"), "server table present");
-        assert!(content.contains("[mcp.github]"), "server table present");
-        assert!(content.contains("\"search\""), "tool name migrated");
-        assert!(content.contains("\"issue\""), "tool name migrated");
-        assert!(
-            !content.contains("mcp:deepwiki__search"),
-            "old flat key gone"
-        );
-        assert!(!content.contains("mcp:github__issue"), "old flat key gone");
-        assert!(!content.contains("__"), "no old __ separator remains");
-    }
-
-    #[test]
-    fn migrate_mcp_nested_bare_keys() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        // Bare TOML key [mcp.deepwiki__search] creates nested mcp → deepwiki__search
-        fs::write(
-            global.join("permissions.toml"),
-            "[mcp]\n\
-             deepwiki__search = true\n\
-             github__issue = true\n",
-        )
-        .unwrap();
-
-        let _perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
-
-        let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
-        assert!(content.contains("[mcp.deepwiki]"), "server table present");
-        assert!(content.contains("[mcp.github]"), "server table present");
-        assert!(content.contains("\"search\""), "tool name migrated");
-        assert!(content.contains("\"issue\""), "tool name migrated");
-        assert!(!content.contains("__"), "no old __ separator remains");
-    }
-
-    #[test]
     fn empty_tool_key_sections_ignored() {
         let dir = TempDir::new().unwrap();
         let global = global_config_dir(dir.path());
         write_global_permissions(dir.path(), "[\"\"]\ndefault = \"allow\"\nallow = [\"x\"]\n");
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
         assert!(perms.rules.is_empty());
         assert!(perms.tool_defaults.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn migration_applies_in_memory_when_write_fails() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        fs::write(
-            global.join("permissions.toml"),
-            "[\"mcp:github__delete\"]\ndeny = true\n",
-        )
-        .unwrap();
-        fs::set_permissions(&global, fs::Permissions::from_mode(0o555)).unwrap();
-        if fs::write(global.join("probe"), b"x").is_ok() {
-            return; // running as root, cannot simulate a read-only dir
-        }
-
-        let perms = load_permissions_inner(
-            std::slice::from_ref(&global),
-            &ProjectConfig::for_project(dir.path()),
-        );
-        fs::set_permissions(&global, fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert_eq!(perms.rules.len(), 1);
-        assert_eq!(perms.rules[0].effect, Effect::Deny);
-        assert_eq!(
-            perms.rules[0].tool,
-            ToolKey::parse("github.delete").unwrap()
-        );
     }
 
     // Setting an environment variable is only sound while no other thread

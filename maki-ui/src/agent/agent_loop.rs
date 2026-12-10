@@ -1,31 +1,30 @@
+use crate::agent::UnboundedSender;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use maki_agent::agent::{self, AgentHooks};
+use maki_agent::mcp::McpHandle;
 use maki_agent::mcp::config::McpServerStatus;
-use maki_agent::mcp::{McpHandle, McpSession};
-use maki_agent::permissions::PermissionManager;
-use maki_agent::prompt::ResolvedSlots;
+use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::template;
 use maki_agent::template::Vars;
-use maki_agent::tools::{FileAccess, RequestTools, ToolAudience, ToolRegistry};
+use maki_agent::tools::{BackgroundFor, RequestTools, ToolAudience, ToolRegistry};
 use maki_agent::{
-    Agent, AgentConfig, AgentEvent, AgentInput, AgentParams, AgentRunParams, CancelMap,
-    CancelToken, DoneReason, Envelope, EventSender, History, Instructions, McpCommand, PromptRole,
-    RunContext, RunContextBuilder, RunLedger, SessionMailbox, SharedMessages, ToolOutputLines,
+    Agent, AgentConfig, AgentEvent, AgentInput, AgentParams, AgentRunParams, AgentSeed, CancelMap,
+    CancelToken, DoneReason, Envelope, EventSender, History, HostPrompt, Instructions, McpCommand,
+    RunContextBuilder, RunLedger, RunTotals, SessionMailbox, SharedMessages,
 };
-use maki_config::ModelPolicy;
 use maki_lua::EventHandle;
-use maki_providers::{AgentError, ContextGauge, Message, Model};
-use maki_storage::id::SessionRef;
+use maki_providers::{AgentError, ContextGauge, Model};
+use maki_storage::blocking;
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
 use tracing::error;
 
-use super::ModelSlot;
 use super::run_cancels::RunCancels;
 use super::shared_queue::{self, Compaction, QueueReceiver, QueueRun};
 
-fn base_tools(
+async fn base_tools(
     vars: &Vars,
     model: &Model,
     config: &AgentConfig,
@@ -41,77 +40,77 @@ fn base_tools(
         workflow,
         has_mcp,
     )
+    .await
+}
+
+/// The loop's side of everything it shares with its `AgentHandles`.
+pub(super) struct LoopEnds {
+    pub(super) shared_history: SharedMessages,
+    pub(super) agent_tx: UnboundedSender<Envelope>,
+    pub(super) answer_rx: UnboundedReceiver<String>,
+    pub(super) queue: Arc<QueueReceiver>,
+    pub(super) notify_rx: Receiver<()>,
+    pub(super) cancels: Arc<RunCancels>,
+    pub(super) mailbox: SessionMailbox,
+    pub(super) subagent_cancels: Arc<CancelMap<String>>,
 }
 
 pub(super) struct AgentLoop {
-    model_slot: Arc<ArcSwap<ModelSlot>>,
-    config: AgentConfig,
-    tool_output_lines: ToolOutputLines,
+    /// The registry only holds the seed weakly, so plugins can reach it for
+    /// exactly as long as this loop lives.
+    seed: Arc<AgentSeed>,
     vars: Vars,
     instructions: Instructions,
-    mcp: Option<McpSession>,
     history: History,
     /// Owned beside `history` because it describes that transcript and outlives
     /// every run over it, so the provider's own counts pile up between turns.
     gauge: ContextGauge,
     cancels: Arc<RunCancels>,
-    permissions: Arc<PermissionManager>,
-    file_access: Arc<FileAccess>,
-    agent_tx: flume::Sender<Envelope>,
-    answer_rx: Arc<smol::lock::Mutex<flume::Receiver<String>>>,
+    agent_tx: UnboundedSender<Envelope>,
+    answer_rx: Arc<Mutex<UnboundedReceiver<String>>>,
     queue: Arc<QueueReceiver>,
-    session_id: SessionRef,
+    notify_rx: Receiver<()>,
     mailbox: SessionMailbox,
-    timeouts: maki_providers::Timeouts,
     lua_handle: EventHandle,
     subagent_cancels: Arc<CancelMap<String>>,
-    model_policy: Arc<ModelPolicy>,
+    host_prompt: Arc<HostPrompt>,
 }
 
 impl AgentLoop {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        model_slot: Arc<ArcSwap<ModelSlot>>,
-        config: AgentConfig,
-        tool_output_lines: ToolOutputLines,
+        seed: AgentSeed,
         resumed: Resumed,
-        shared_history: SharedMessages,
-        mcp_handle: Option<McpHandle>,
-        permissions: Arc<PermissionManager>,
-        agent_tx: flume::Sender<Envelope>,
-        answer_rx: flume::Receiver<String>,
-        queue: Arc<QueueReceiver>,
-        cancels: Arc<RunCancels>,
-        mailbox: SessionMailbox,
-        timeouts: maki_providers::Timeouts,
+        LoopEnds {
+            shared_history,
+            agent_tx,
+            answer_rx,
+            queue,
+            notify_rx,
+            cancels,
+            mailbox,
+            subagent_cancels,
+        }: LoopEnds,
         lua_handle: EventHandle,
-        subagent_cancels: Arc<CancelMap<String>>,
-        model_policy: Arc<ModelPolicy>,
+        host_prompt: Arc<HostPrompt>,
     ) -> Self {
-        let mcp = mcp_handle.map(|h| McpSession::new(h, &resumed.history));
+        let seed = mailbox.publish_seed(seed);
         Self {
-            session_id: resumed.id,
-            model_slot,
-            config,
-            tool_output_lines,
+            seed,
             vars: Vars::default(),
             instructions: Instructions::default(),
-            mcp,
             history: History::restored(resumed.history)
                 .with_frame(resumed.frame)
                 .with_mirror(shared_history),
             gauge: ContextGauge::restored(resumed.context_size),
             cancels,
-            permissions,
-            file_access: FileAccess::fresh(),
             agent_tx,
-            answer_rx: Arc::new(smol::lock::Mutex::new(answer_rx)),
+            answer_rx: Arc::new(Mutex::new(answer_rx)),
             queue,
+            notify_rx,
             mailbox,
-            timeouts,
             lua_handle,
             subagent_cancels,
-            model_policy,
+            host_prompt,
         }
     }
 
@@ -120,7 +119,7 @@ impl AgentLoop {
             return;
         }
 
-        while let Ok(()) = self.queue.recv_notify().await {
+        while self.notify_rx.recv().await.is_some() {
             let mut last_run_id = None;
             while let Some(mut run) = self.queue.pop_run() {
                 let Some(run_id) = run.drop_cancelled(self.cancels.min_run_id()) else {
@@ -139,7 +138,8 @@ impl AgentLoop {
 
     async fn process_run(&mut self, run: QueueRun, run_id: u64) {
         let live = self.cancels.start(run_id);
-        let result = self.dispatch_run(run, run_id, live.token()).await;
+        let ledger = Arc::new(RunLedger::default());
+        let result = self.dispatch_run(run, run_id, live.token(), &ledger).await;
         // A `tool_use_id` only names work inside the run that issued the call,
         // so the run ending is what stops whatever still hangs off one, rather
         // than a group emptying out.
@@ -150,7 +150,7 @@ impl AgentLoop {
         // the app already drew, leave the status bar red and fail the exit
         // under `--exit-on-done`.
         if let Err(e) = result {
-            self.emit_error(run_id, e);
+            self.emit_error(run_id, e, ledger.totals());
         }
     }
 
@@ -159,11 +159,13 @@ impl AgentLoop {
         run: QueueRun,
         run_id: u64,
         cancel: &CancelToken,
+        ledger: &Arc<RunLedger>,
     ) -> Result<(), AgentError> {
         let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
         match run {
             QueueRun::Compact(compaction) => {
-                self.do_compact(&event_tx, &compaction, cancel).await?;
+                self.do_compact(&event_tx, &compaction, cancel, ledger)
+                    .await?;
             }
             QueueRun::Messages(messages) => {
                 let inputs = messages
@@ -179,7 +181,7 @@ impl AgentLoop {
                     })
                     .collect();
                 if let Some(input) = shared_queue::merge_inputs(inputs) {
-                    self.do_agent_run(input, event_tx, cancel).await?;
+                    self.do_agent_run(input, event_tx, cancel, ledger).await?;
                 }
             }
         }
@@ -197,7 +199,7 @@ impl AgentLoop {
             return false;
         }
 
-        if let Some(ref mcp) = self.mcp {
+        if let Some(ref mcp) = self.seed.mcp {
             // The queue is drained right after this, and a prompt typed during
             // startup must still carry the MCP tools.
             if teardown.race(mcp.ready()).await.is_err() {
@@ -211,21 +213,32 @@ impl AgentLoop {
     /// What a run would start with now. Every run and `/compact` take it from
     /// here, so the frame a compaction leaves behind is the one the next run
     /// keeps, not a near copy that costs it the cache.
-    async fn context_builder(&mut self) -> (RunContextBuilder, Arc<ResolvedSlots>) {
+    async fn context_builder(&mut self) -> (RunContextBuilder, Arc<ResolvedPrompts>) {
         let old_cwd = self.vars.apply("{cwd}").into_owned();
         self.vars = template::env_vars();
         if *self.vars.apply("{cwd}") != old_cwd {
             self.reload_instructions().await;
         }
-        let prompt_slots = Arc::new(self.lua_handle.collect_prompt_slots_async().await);
-        let vars = self.vars.clone();
-        let instructions = self.instructions.text.clone();
-        let slots = Arc::clone(&prompt_slots);
-        let config = self.config.clone();
-        let has_mcp = self.mcp.is_some();
+        let prompt_slots = Arc::new(
+            self.lua_handle
+                .collect_prompt_slots(Some(self.seed.session_id.as_str()))
+                .await,
+        );
+        let has_mcp = self.seed.mcp.is_some();
+        let spec = Arc::new((
+            self.vars.clone(),
+            self.instructions.text.clone(),
+            Arc::clone(&prompt_slots),
+            self.seed.config.clone(),
+            Arc::clone(&self.host_prompt),
+        ));
         let context: RunContextBuilder = Arc::new(move |model, workflow| {
-            let tools = base_tools(&vars, model, &config, has_mcp, workflow);
-            RunContext::render(&vars, &instructions, &slots, model, tools)
+            let (spec, model) = (Arc::clone(&spec), model.clone());
+            Box::pin(async move {
+                let (vars, instructions, slots, config, host_prompt) = &*spec;
+                let tools = base_tools(vars, &model, config, has_mcp, workflow).await;
+                host_prompt.context(vars, instructions, slots, &model, tools)
+            })
         });
         (context, prompt_slots)
     }
@@ -235,22 +248,20 @@ impl AgentLoop {
         event_tx: &EventSender,
         compaction: &Compaction,
         cancel: &CancelToken,
+        ledger: &RunLedger,
     ) -> Result<DoneReason, AgentError> {
         let (context, _) = self.context_builder().await;
-        let slot = self.model_slot.load();
+        let slot = self.seed.model_slot.load();
         let (provider, model) = agent::resolve_compaction_model(
             &slot.provider,
             &slot.model,
-            self.timeouts,
-            &self.model_policy,
+            self.seed.timeouts,
+            &self.seed.model_policy,
         )
         .await;
-        // The summary goes out under a fresh frame for the session's own model,
-        // so the gauge and `/btw` read the prompt the next run sends.
-        let next = context(&slot.model, compaction.workflow);
         let hooks = AgentHooks {
             registry: ToolRegistry::global(),
-            session_id: Some(&self.session_id),
+            session_id: Some(&self.seed.session_id),
             task_id: None,
             model: &slot.model,
             cancel,
@@ -261,13 +272,16 @@ impl AgentLoop {
             &model,
             &mut self.history,
             &mut self.gauge,
-            next,
-            self.mcp.as_ref(),
+            &context,
+            compaction.workflow,
+            self.seed.mcp.as_ref(),
             event_tx,
             &hooks,
-            &self.config,
+            &self.seed.config,
             compaction.instructions.as_deref(),
-            self.timeouts.retry,
+            self.seed.timeouts.retry,
+            compaction.reason,
+            ledger,
         )
         .await
     }
@@ -277,41 +291,21 @@ impl AgentLoop {
         mut input: AgentInput,
         event_tx: EventSender,
         cancel: &CancelToken,
+        ledger: &Arc<RunLedger>,
     ) -> Result<DoneReason, AgentError> {
         let (context, prompt_slots) = self.context_builder().await;
 
         if let Some(ref prompt_ref) = input.prompt {
-            let Some(ref mcp) = self.mcp else {
-                return Err(AgentError::Tool {
-                    tool: "mcp_prompt".into(),
-                    message: "MCP not available".into(),
-                });
-            };
-            let messages = mcp
-                .get_prompt(&prompt_ref.qualified_name, &prompt_ref.arguments)
-                .await
-                .map_err(|e| AgentError::Tool {
-                    tool: "mcp_prompt".into(),
-                    message: e.to_string(),
-                })?;
-            for pm in messages {
-                let text = pm.content.text.unwrap_or_default();
-                let msg = match pm.role {
-                    PromptRole::Assistant => Message {
-                        role: maki_providers::Role::Assistant,
-                        content: vec![maki_providers::ContentBlock::Text { text }],
-                        ..Default::default()
-                    },
-                    PromptRole::User => Message::user(text),
-                };
-                input.preamble.push(msg);
-            }
+            let mcp = self.seed.mcp.as_deref();
+            input
+                .preamble
+                .extend(McpHandle::prompt_preamble(mcp, prompt_ref).await?);
         }
 
         // Read after the awaits above, not before: a switch can land while the
         // run is still starting up, and the frame and the request both have to
         // name the model that is current now.
-        let slot = self.model_slot.load();
+        let slot = self.seed.model_slot.load();
 
         while self.answer_rx.lock().await.try_recv().is_ok() {}
 
@@ -319,20 +313,20 @@ impl AgentLoop {
             AgentParams {
                 provider: Arc::clone(&slot.provider),
                 model: slot.model.clone(),
-                config: self.config.clone(),
-                tool_output_lines: self.tool_output_lines,
-                permissions: Arc::clone(&self.permissions),
-                session_id: Some(self.session_id.clone()),
+                config: self.seed.config.clone(),
+                tool_output_lines: self.seed.tool_output_lines,
+                permissions: Arc::clone(&self.seed.permissions),
+                session_id: Some(self.seed.session_id.clone()),
+                background_for: BackgroundFor::None,
                 task_id: None,
                 mailbox: Some(self.mailbox.clone()),
-                timeouts: self.timeouts,
-                file_access: Arc::clone(&self.file_access),
+                timeouts: self.seed.timeouts,
+                file_access: Arc::clone(&self.seed.file_access),
                 prompt_slots: Arc::clone(&prompt_slots),
                 subagent_cancels: Arc::clone(&self.subagent_cancels),
-                ledger: Arc::new(RunLedger::default()),
-                registry: Arc::clone(maki_agent::tools::ToolRegistry::global_arc()),
+                ledger: Arc::clone(ledger),
                 audience: ToolAudience::MAIN,
-                model_policy: Arc::clone(&self.model_policy),
+                model_policy: Arc::clone(&self.seed.model_policy),
             },
             AgentRunParams {
                 history: &mut self.history,
@@ -341,13 +335,16 @@ impl AgentLoop {
                 context,
             },
         )
-        .with_loaded_instructions(self.instructions.loaded.clone())
+        .with_loaded_instructions(
+            self.instructions.loaded.clone(),
+            self.instructions.files.clone(),
+        )
         .with_user_response_rx(Arc::clone(&self.answer_rx))
         .with_reauth(true)
         .with_interrupt_source(Arc::clone(&self.queue) as Arc<dyn maki_agent::InterruptSource>)
         .with_cancel(cancel.clone())
-        .with_model_sync(Arc::clone(&self.model_slot))
-        .with_mcp(self.mcp.clone());
+        .with_model_sync(Arc::clone(&self.seed.model_slot))
+        .with_mcp(self.seed.mcp.clone());
 
         let result = agent.run(input).await;
         drop(agent);
@@ -356,13 +353,19 @@ impl AgentLoop {
 
     async fn reload_instructions(&mut self) {
         let cwd = self.vars.apply("{cwd}").into_owned();
-        self.instructions = smol::unblock(move || agent::load_instructions(&cwd)).await;
+        let config = self.seed.config.instructions.clone();
+        self.instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
+        // Background sessions started from the seed read its list, so it has
+        // to follow every reload, the startup one included.
+        self.seed
+            .instruction_files
+            .store(Arc::clone(&self.instructions.files));
     }
 
-    fn emit_error(&self, run_id: u64, error: AgentError) {
+    fn emit_error(&self, run_id: u64, error: AgentError, totals: RunTotals) {
         error!(error = %error, "agent error");
         let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
-        let _ = event_tx.send(AgentEvent::error(&error));
+        let _ = event_tx.send(AgentEvent::error(&error, totals));
     }
 }
 
@@ -381,7 +384,7 @@ fn spawn_oauth_for_needs_auth(handle: &McpHandle) {
         let www_auth = url.clone();
         let oauth = info.oauth.clone();
         let ca_file = info.ca_file.clone();
-        smol::spawn(async move {
+        tokio::spawn(async move {
             let storage = match maki_storage::StateDir::resolve() {
                 Ok(s) => s,
                 Err(e) => {
@@ -407,7 +410,6 @@ fn spawn_oauth_for_needs_auth(handle: &McpHandle) {
                 server: server_name.clone(),
             });
             tracing::info!(server = %server_name, "MCP server authenticated via OAuth");
-        })
-        .detach();
+        });
     }
 }

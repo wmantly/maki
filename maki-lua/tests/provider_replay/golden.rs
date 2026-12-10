@@ -21,23 +21,26 @@
 //! slug), so [`every_golden_replays`] runs each file in a child process of
 //! this binary. Nothing one case leaves behind can reach the next.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::iter;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, thread};
+use tokio::sync::mpsc::unbounded_channel;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use maki_config::providers::base_url_env_var;
 use maki_lua::PluginHost;
+use maki_lua::test_support::runtime;
 use maki_providers::model::ModelInfo;
 use maki_providers::model_registry;
 use maki_providers::plugin;
 use maki_providers::provider::Provider;
-use maki_providers::test_support::{Canned, Recorded, Requests, is_routed, serve};
+use maki_providers::test_support::{Canned, Recorded, Requests, is_routed, isolated_home, serve};
 use maki_providers::{
     AgentError, Message, Model, ProviderEvent, RequestOptions, StreamResponse, ThinkingSupport,
     Timeouts,
@@ -45,10 +48,10 @@ use maki_providers::{
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::StoredThinking;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
-use super::{isolated_state, load_bundled};
+use super::load_bundled_with_opts;
 
 const GOLDEN_DIR: &str = "tests/goldens";
 const GOLDEN_EXTENSION: &str = "json";
@@ -60,6 +63,9 @@ const UPDATE_ON: &str = "1";
 const HOST_HEADER: &str = "host";
 const USER_AGENT_HEADER: &str = "user-agent";
 const VOLATILE_VALUE: &str = "<volatile>";
+const ACCEPT_ENCODING_POINTER: &str = "/headers/accept-encoding";
+const CODING_SEPARATOR: char = ',';
+const CANONICAL_CODING_SEPARATOR: &str = ", ";
 const REQUESTS_KEY: &str = "requests";
 const BODY_KEY: &str = "body";
 const PATH_KEY: &str = "path";
@@ -72,6 +78,7 @@ const RESET_AT_KEY: &str = "reset_at";
 const LIMITS_POINTER: &str = "/outcome/usage/limits";
 const TODAY: &str = "<today>";
 const NEXT_UTC_MIDNIGHT: &str = "<next-utc-midnight>";
+const NO_CLOCK: Vec<Timestamp> = Vec::new();
 
 const PROMPT: &str = "read a.txt";
 const SYSTEM: &str = "You are a replay fixture.";
@@ -103,6 +110,10 @@ const NO_MIDNIGHT: &str = "the day after a sampled one is representable";
 struct GoldenFile {
     call: Value,
     script: Value,
+    /// The `plugins` table from `maki.setup`, so a case can load its plugin
+    /// with the options a user who set them would have.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    plugins: HashMap<String, Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected: Option<Value>,
 }
@@ -275,14 +286,14 @@ fn replay(path: &Path) {
         .and_then(|slug| slug.to_str())
         .expect(NO_SLUG);
 
-    let replay = Replay::open(slug, script.leak());
-    let observed = match &call {
-        Call::Stream(turn) => replay.stream(turn),
-        Call::Discovered(turn) => replay.discovered(slug, turn),
+    let replay = Replay::open(slug, script.leak(), golden.plugins.clone());
+    let (observed, clock) = match &call {
+        Call::Stream(turn) => (replay.stream(turn), NO_CLOCK),
+        Call::Discovered(turn) => (replay.discovered(slug, turn), NO_CLOCK),
         Call::Usage {} => replay.usage(),
-        Call::Models {} => replay.models(),
+        Call::Models {} => (replay.models(), NO_CLOCK),
     };
-    assert_golden(path, golden, &observed);
+    assert_golden(path, golden, observed, &clock);
 }
 
 /// The question every turn asks unless its golden says otherwise, so two
@@ -322,11 +333,15 @@ impl Replay {
     /// The recorded server goes in `<SLUG>_BASE_URL` because it is the only
     /// origin a test can set. The declared `base_url` is the real provider, and
     /// `auth.base_url` only comes from an auth hook.
-    fn open(slug: &str, script: &'static [Canned]) -> Self {
-        let home = isolated_state();
+    fn open(
+        slug: &str,
+        script: &'static [Canned],
+        opts: HashMap<String, Map<String, Value>>,
+    ) -> Self {
+        let home = isolated_home();
         let (base_url, requests) = serve(script);
         unsafe { env::set_var(base_url_env_var(slug), base_url) };
-        let host = load_bundled(slug);
+        let host = load_bundled_with_opts(slug, opts);
         let key_env = plugin::spec(slug).expect(NOT_DECLARED).api_key_env;
         unsafe { env::set_var(key_env, API_KEY) };
         let provider = plugin::create(slug, Timeouts::default()).expect(CREATE_FAILED);
@@ -348,23 +363,22 @@ impl Replay {
         })
     }
 
-    fn usage(&self) -> Value {
+    fn usage(&self) -> (Value, Vec<Timestamp>) {
         let before = Timestamp::now();
-        let result = smol::block_on(self.provider.fetch_usage());
+        let result = runtime().block_on(self.provider.fetch_usage());
         let after = Timestamp::now();
-        let mut observed = json!({
+        let observed = json!({
             REQUESTS_KEY: self.recorded(),
             OUTCOME_KEY: match &result {
                 Ok(usage) => json!({ USAGE_KEY: usage }),
                 Err(e) => failure(e),
             },
         });
-        normalise_clock(&mut observed, &[before, after]);
-        observed
+        (observed, vec![before, after])
     }
 
     fn models(&self) -> Value {
-        let listed = smol::block_on(self.provider.list_models());
+        let listed = runtime().block_on(self.provider.list_models());
         json!({
             REQUESTS_KEY: self.recorded(),
             OUTCOME_KEY: listing(&listed),
@@ -376,7 +390,7 @@ impl Replay {
     /// through the request path alone.
     fn discovered(&self, slug: &str, turn: &Turn) -> Value {
         let model = turn.model();
-        let listed = smol::block_on(self.provider.list_models());
+        let listed = runtime().block_on(self.provider.list_models());
         if let Ok(models) = &listed {
             model_registry::set_known_models(slug, models.clone());
         }
@@ -399,8 +413,8 @@ impl Replay {
             .clone()
             .unwrap_or_else(|| vec![Message::user(PROMPT.to_owned())]);
         let tools = turn.tools.clone().unwrap_or_else(tools);
-        let (tx, rx) = flume::unbounded();
-        let result = smol::block_on(self.provider.stream_message(
+        let (tx, mut rx) = unbounded_channel();
+        let result = runtime().block_on(self.provider.stream_message(
             model,
             &messages,
             SYSTEM,
@@ -408,12 +422,12 @@ impl Replay {
             &tx,
             RequestOptions {
                 thinking: turn.thinking.into(),
-                fast: false,
+                ..Default::default()
             },
             turn.session.as_ref(),
         ));
         drop(tx);
-        (rx.drain().collect(), result)
+        (iter::from_fn(|| rx.try_recv().ok()).collect(), result)
     }
 
     /// Arrival order, unless the script is routed. Routed requests raced each
@@ -436,8 +450,9 @@ fn listing(listed: &Result<Vec<ModelInfo>, AgentError>) -> Value {
     }
 }
 
-/// Takes the wall clock out of a usage observation without a clock seam in
-/// production: today's UTC date inside a request path becomes `<today>`, and
+/// Takes the wall clock out of a usage observation, applied to both sides of
+/// the golden compare, without a clock seam in production: today's UTC date
+/// inside a request path becomes `<today>`, and
 /// a `reset_at` equal to the next UTC midnight becomes `<next-utc-midnight>`.
 ///
 /// `samples` are read before and after the call and each is accepted, so a
@@ -480,10 +495,10 @@ fn normalise_clock(observed: &mut Value, samples: &[Timestamp]) {
 /// The UTC date `at` falls on, as `YYYY-MM-DD`, and the epoch milliseconds of
 /// the midnight that ends it.
 fn utc_day(at: Timestamp) -> (String, u64) {
-    let day = at.to_zoned(TimeZone::UTC).date();
+    let day = at.to_zoned_datetime(TimeZone::UTC).date();
     let midnight = day
         .tomorrow()
-        .and_then(|next| next.to_zoned(TimeZone::UTC))
+        .and_then(|next| next.to_zoned_datetime(TimeZone::UTC))
         .expect(NO_MIDNIGHT);
     (
         day.to_string(),
@@ -584,6 +599,13 @@ fn canonical_observation(observed: &Value) -> Value {
         .and_then(Value::as_array_mut)
         .expect(NO_REQUESTS);
     for request in requests {
+        // The codings a client accepts are a set. How the list is ordered and
+        // spaced is up to its HTTP library, not the provider.
+        if let Some(Value::String(codings)) = request.pointer_mut(ACCEPT_ENCODING_POINTER) {
+            let mut sorted: Vec<_> = codings.split(CODING_SEPARATOR).map(str::trim).collect();
+            sorted.sort_unstable();
+            *codings = sorted.join(CANONICAL_CODING_SEPARATOR);
+        }
         let Some(body) = request.get_mut(BODY_KEY) else {
             continue;
         };
@@ -617,8 +639,16 @@ fn sorted(value: &Value) -> Value {
 /// when the golden has none and `UPDATE_GOLDENS=1`. Both sides are
 /// canonicalised, so this asserts what the provider did and never which
 /// crates the test binary was linked against.
-fn assert_golden(path: &Path, mut golden: GoldenFile, observed: &Value) {
-    let observed = canonical_observation(&through_text(observed));
+///
+/// `clock` is the usage call's before/after samples, empty otherwise. Both
+/// sides go through [`normalise_clock`] with them: the wall clock is no more
+/// a provider fact than the link graph is, and a golden recorded the day
+/// before its `reset_at` midnight holds the raw epoch where one recorded on
+/// that day holds the placeholder. Scrubbing only the observed side made
+/// either file fail exactly on the other day.
+fn assert_golden(path: &Path, mut golden: GoldenFile, mut observed: Value, clock: &[Timestamp]) {
+    normalise_clock(&mut observed, clock);
+    let observed = canonical_observation(&through_text(&observed));
     let Some(recorded) = &golden.expected else {
         assert!(
             env::var(UPDATE_ENV).is_ok_and(|value| value == UPDATE_ON),
@@ -629,7 +659,8 @@ fn assert_golden(path: &Path, mut golden: GoldenFile, observed: &Value) {
         fs::write(path, pretty(&golden) + "\n").expect(WRITE_FAILED);
         return;
     };
-    let expected = canonical_observation(recorded);
+    let mut expected = canonical_observation(recorded);
+    normalise_clock(&mut expected, clock);
     assert!(
         observed == expected,
         "{} drifted\n--- recorded\n{}\n--- observed\n{}",
@@ -655,6 +686,7 @@ mod tests {
     const DATED_PATH: &str = "/global/activity?start_date=2026-09-23&end_date=2026-09-23";
     const NEXT_DATED_PATH: &str = "/spend/logs/v2?start_date=2026-09-24&end_date=2026-09-24";
     const STALE_PATH: &str = "/global/activity?start_date=2026-09-22&end_date=2026-09-22";
+    const UNDATED_PATH: &str = "/v1/billing/subscription";
 
     fn observation(path: &str, reset_at: u64) -> Value {
         json!({
@@ -688,6 +720,30 @@ mod tests {
         assert_eq!(
             observed.pointer(LIMITS_POINTER).unwrap()[0][RESET_AT_KEY],
             expected_reset_at
+        );
+    }
+
+    /// A recorded usage golden holds either form of its midnight `reset_at`:
+    /// the raw epoch the recording day left behind, or the placeholder from a
+    /// provider whose value tracks the clock. Both must compare equal to the
+    /// same call on the day that raw epoch ends, the day the bug hid.
+    #[test_case(json!(SEPTEMBER_24_MS) ; "recorded_raw_epoch")]
+    #[test_case(json!(NEXT_UTC_MIDNIGHT) ; "recorded_placeholder")]
+    fn the_compare_scrubs_the_recorded_reset_at_with_the_call(recorded_reset_at: Value) {
+        let mut recorded = observation(UNDATED_PATH, SEPTEMBER_24_MS);
+        recorded.pointer_mut(LIMITS_POINTER).unwrap()[0][RESET_AT_KEY] = recorded_reset_at;
+        let golden = GoldenFile {
+            call: Value::Null,
+            script: Value::Null,
+            plugins: HashMap::new(),
+            expected: Some(recorded),
+        };
+        let at = NOON.parse().unwrap();
+        assert_golden(
+            Path::new("an in-memory golden"),
+            golden,
+            observation(UNDATED_PATH, SEPTEMBER_24_MS),
+            &[at, at],
         );
     }
 }

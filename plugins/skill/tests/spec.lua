@@ -1,6 +1,11 @@
 local helpers = require("skill_helpers")
 local parse_frontmatter = helpers.parse_frontmatter
+local skill_fields = helpers.skill_fields
 local build_skill_list = helpers.build_skill_list
+local format_output = helpers.format_output
+local parse_output = helpers.parse_output
+
+local LOCATION = "/home/u/.config/maki/skills/release/SKILL.md"
 
 local failures = {}
 
@@ -52,6 +57,12 @@ case("frontmatter_invalid_yaml_falls_back", function()
   eq(body, "Body")
 end)
 
+case("frontmatter_that_is_not_a_mapping_reads_as_empty", function()
+  local fm, body = parse_frontmatter("---\n42\n---\nBody")
+  eq(next(fm), nil)
+  eq(body, "Body")
+end)
+
 case("frontmatter_empty_body_after_close", function()
   local fm, body = parse_frontmatter("---\nname: x\n---\n   ")
   eq(fm.name, "x")
@@ -65,8 +76,22 @@ case("frontmatter_body_with_embedded_triple_dashes", function()
 end)
 
 case("frontmatter_only_dashes_no_yaml", function()
-  local fm, body = parse_frontmatter("---\n\n---\nBody")
+  local _, body = parse_frontmatter("---\n\n---\nBody")
   eq(body, "Body")
+end)
+
+-- ── skill_fields ──
+
+case("skill_fields_keep_string_values", function()
+  local name, description = skill_fields({ name = "release", description = "Cut a release" }, "dir")
+  eq(name, "release")
+  eq(description, "Cut a release")
+end)
+
+case("skill_fields_replace_non_string_values", function()
+  local name, description = skill_fields({ name = { "release" }, description = { "Cut", "it" } }, "dir")
+  eq(name, "dir")
+  eq(description, "")
 end)
 
 -- ── build_skill_list ──
@@ -100,6 +125,31 @@ case("build_skill_list_sorted_alphabetically", function()
   local zebra_pos = result:find("zebra")
   assert(alpha_pos < middle_pos, "alpha should come before middle")
   assert(middle_pos < zebra_pos, "middle should come before zebra")
+end)
+
+-- ── llm text round trip ──
+
+case("format_output_numbers_each_line_under_location", function()
+  eq(format_output(LOCATION, "# Release\nTag it."), LOCATION .. "\n   1 | # Release\n   2 | Tag it.")
+end)
+
+for name, content in pairs({
+  blank_lines = "a\n\n\nb",
+  trailing_newline = "a\nb\n",
+  single_line = "only",
+  looks_like_format = "   1 | nested\n  12 | more",
+  many_lines = string.rep("x\n", 12000) .. "end",
+}) do
+  case("parse_output_inverts_format_output_" .. name, function()
+    local location, parsed = parse_output(format_output(LOCATION, content))
+    eq(location, LOCATION)
+    eq(parsed, content)
+  end)
+end
+
+case("parse_output_rejects_text_that_is_not_a_listing", function()
+  eq(parse_output("error: name is required"), nil)
+  eq(parse_output("skill not found: x\n\n<available_skills>\n- a: b\n</available_skills>"), nil)
 end)
 
 -- ── builtin plugin_dev skill ──

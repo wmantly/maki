@@ -1,25 +1,25 @@
 use std::borrow::Cow;
+use std::fs;
+use std::mem;
 use std::path::{Path, PathBuf};
 
 use crate::agent::QueuedMessage;
-use crate::components::Status;
+use crate::components::DisplayMessage;
 use crate::theme;
 use maki_agent::{AgentInput, AgentMode, InputSource};
+use maki_lua::agent_autocmd::HostEvent;
+use maki_providers::RequestOptions;
 use maki_storage::StateDir;
 use maki_storage::plans;
 use ratatui::style::{Color, Modifier, Style};
+use tracing::debug;
 
-use super::App;
+use super::{App, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Build,
     Plan,
-}
-
-pub(crate) enum PlanTrigger {
-    WriteDone,
-    InteractivePrompt,
 }
 
 impl Mode {
@@ -36,31 +36,42 @@ pub(crate) enum PlanState {
     #[default]
     None,
     Drafting(PathBuf),
-    Ready(PathBuf),
+    /// `revision` is the text the user was last shown. A plan restored from
+    /// disk has none, because this transcript never showed it.
+    Ready {
+        path: PathBuf,
+        revision: Option<String>,
+    },
 }
 
 impl PlanState {
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
             Self::None => Option::None,
-            Self::Drafting(p) | Self::Ready(p) => Some(p),
+            Self::Drafting(path) | Self::Ready { path, .. } => Some(path),
         }
     }
 
-    pub(crate) fn mark_ready(&mut self) {
-        if let Self::Drafting(p) = self {
-            *self = Self::Ready(std::mem::take(p));
-        }
-    }
-
-    pub(crate) fn mark_drafting(&mut self) {
-        if let Self::Ready(p) = self {
-            *self = Self::Drafting(std::mem::take(p));
-        }
+    /// Remembers {content} as shown and says if it is new. Showing the same
+    /// text again would only print the plan twice and wake plugins for nothing.
+    pub(crate) fn offer(&mut self, content: &str) -> bool {
+        let path = match self {
+            Self::None => return false,
+            Self::Ready {
+                revision: Some(revision),
+                ..
+            } if revision == content => return false,
+            Self::Drafting(path) | Self::Ready { path, .. } => mem::take(path),
+        };
+        *self = Self::Ready {
+            path,
+            revision: Some(content.to_owned()),
+        };
+        true
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready(_))
+        matches!(self, Self::Ready { .. })
     }
 
     pub(crate) fn allocate_path(&mut self, storage: &StateDir) {
@@ -73,31 +84,39 @@ impl PlanState {
 }
 
 impl App {
-    pub(crate) fn transition_plan(&mut self, trigger: PlanTrigger) {
-        if self.state.mode != Mode::Plan {
-            return;
+    /// The agent has nothing left to do, so the plan on disk is the one it
+    /// hands over. Waiting for this instead of the first write means the user
+    /// never approves a half-edited plan. After an error the user has that to
+    /// deal with first.
+    pub(crate) fn on_queue_drained(&mut self) {
+        if self.state.mode == Mode::Plan && self.status == Status::Idle {
+            self.offer_plan_revision();
         }
-        match trigger {
-            PlanTrigger::WriteDone => {
-                if self.state.plan.is_ready() {
-                    return;
-                }
-                self.state.plan.mark_ready();
-                let path = self.state.plan.path().map(|p| p.display().to_string());
-                self.offer_plan_form(path.as_deref());
-                // The path is the whole point here, so with no path we stay
-                // quiet instead of handing a plugin an empty one to open.
-                if let Some(path) = path {
-                    self.fire_session_autocmd("PlanReady", serde_json::json!({ "path": path }));
-                }
+    }
+
+    /// We read the file instead of watching tool results, because a plan can
+    /// change in many ways: an edit, a write inside `batch` or
+    /// `code_execution`, a subagent, an MCP tool. The file sees all of them.
+    pub(super) fn offer_plan_revision(&mut self) -> bool {
+        let Some(path) = self.state.plan.path() else {
+            return false;
+        };
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) => {
+                debug!(path = %path.display(), %error, "no plan revision to offer");
+                return false;
             }
-            PlanTrigger::InteractivePrompt => {
-                if self.state.plan.is_ready() {
-                    self.state.plan.mark_drafting();
-                    self.plan_form.on_plan_drafting();
-                }
-            }
+        };
+        let path = path.display().to_string();
+        if !self.state.plan.offer(&content) {
+            return false;
         }
+        self.main_chat()
+            .push(DisplayMessage::plan(content, path.clone()));
+        self.offer_plan_form(&path);
+        self.fire_session_event(HostEvent::PlanReady { path: &path });
+        true
     }
 
     pub(super) fn enter_plan(&mut self) {
@@ -123,7 +142,7 @@ impl App {
         vec![]
     }
 
-    pub(super) fn agent_mode(&self) -> AgentMode {
+    pub(crate) fn agent_mode(&self) -> AgentMode {
         match self.state.mode {
             Mode::Plan => match self.state.plan.path() {
                 Some(p) => AgentMode::Plan(p.to_path_buf()),
@@ -136,15 +155,26 @@ impl App {
         }
     }
 
+    /// Background subagents are capped by this same value, so they can never
+    /// disagree with the chat's next prompt.
+    pub(crate) fn request_options(&self) -> RequestOptions {
+        RequestOptions {
+            thinking: self.state.thinking,
+            fast: self.state.fast,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn build_agent_input(&self, msg: &QueuedMessage) -> AgentInput {
+        let RequestOptions { thinking, fast, .. } = self.request_options();
         AgentInput {
             message: msg.text.clone(),
             mode: self.agent_mode(),
             images: msg.images.clone(),
             preamble: Vec::new(),
             earlier: Vec::new(),
-            thinking: self.state.thinking,
-            fast: self.state.fast,
+            thinking,
+            fast,
             workflow: self.state.workflow,
             prompt: None,
             source: InputSource::Tui,
@@ -167,11 +197,7 @@ impl App {
     }
 
     pub(crate) fn is_bash_input(&self) -> bool {
-        self.input_box
-            .buffer
-            .lines()
-            .first()
-            .is_some_and(|l| l.starts_with('!'))
+        self.input_box.buffer.value().starts_with('!')
     }
 
     pub(super) fn effective_mode_color(&self) -> Color {
@@ -182,8 +208,10 @@ impl App {
         }
     }
 
+    /// Dim while the agent in front works, so a running task's tab reads
+    /// busy like a streaming main chat.
     pub(super) fn separator_style(&self) -> Style {
-        if self.status == Status::Streaming {
+        if self.active_chat_working() {
             theme::current().input_border
         } else {
             Style::new().fg(self.effective_mode_color())

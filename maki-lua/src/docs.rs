@@ -8,6 +8,8 @@
 //! everything for maki-docgen, and the drift test below asserts docs match
 //! the real `maki` global.
 
+use crate::plugin_permissions::Permission;
+
 pub struct ModuleDoc {
     /// Dotted path, e.g. "maki.base64". Classes use a type name, e.g.
     /// "maki.treesitter.Node".
@@ -35,10 +37,12 @@ pub struct FnDoc {
     pub returns: &'static str,
     /// Lua snippet rendered as a fenced code block, or "" when absent.
     pub example: &'static str,
-    /// Manifest key of the plugin permission gating this function, from the
-    /// `guard =` attribute. Rendered into the docs so the reference can
-    /// never drift from the actual gate.
-    pub guard: Option<&'static str>,
+    /// The plugin permissions gating this function, all of them required,
+    /// from the `guard =` attribute. Rendered into the docs so the reference
+    /// can never drift from the actual gate.
+    pub guard: Option<&'static [Permission]>,
+    /// A plain value such as `maki.NIL`, documented without a call signature.
+    pub value: bool,
 }
 
 pub struct ParamDoc {
@@ -56,6 +60,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::pack::DOCS,
         &api::tool::DOCS,
         &api::autocmd::DOCS,
+        &api::action::DOCS,
         &api::plan::DOCS,
         &api::slot::DOCS,
         &api::agent::DOCS,
@@ -78,6 +83,10 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::model::DOCS,
         &api::net::DOCS,
         &api::net::CONN_DOCS,
+        #[cfg(unix)]
+        &api::net::unix::DOCS,
+        #[cfg(unix)]
+        &api::net::unix::LISTENER_DOCS,
         &api::provider::DOCS,
         &api::provider::AUTH_DOCS,
         &api::session::DOCS,
@@ -96,6 +105,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::ui::win::DOCS,
         &api::ui::buf::DOCS,
         &api::uv::DOCS,
+        &api::version::DOCS,
         &api::yaml::DOCS,
     ]
 }
@@ -106,10 +116,12 @@ mod tests {
     use std::sync::Arc;
 
     use mlua::{Lua, Table, Value};
+    use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::{DocKind, api_docs};
     use crate::api::{Owner, create_maki_global};
-    use crate::plugin_permissions::PluginPermissions;
+    use crate::plugin_permissions::{PluginPermissions, PluginReach};
     use maki_providers::plugin::DeclAuthority;
 
     fn resolve_table(maki: &Table, path: &str) -> Table {
@@ -138,26 +150,45 @@ mod tests {
         keys
     }
 
-    /// Docs and registration live side by side; this test keeps them equal so
-    /// the generated reference can never drift from the real API.
-    #[test]
-    fn docs_match_registered_api() {
-        let lua = Lua::new();
-        let (ui_tx, _ui_rx) = flume::unbounded();
-        let maki = create_maki_global(
-            &lua,
+    fn global(lua: &Lua, permissions: PluginPermissions) -> Table {
+        let (ui_tx, _ui_rx) = unbounded_channel();
+        create_maki_global(
+            lua,
             Arc::default(),
             Arc::default(),
             Owner {
                 name: Arc::from("docs-test"),
                 authority: DeclAuthority::ThirdParty,
+                granted_providers: Arc::from(Vec::new()),
             },
             Some(ui_tx),
-            &PluginPermissions::trusted(),
+            &PluginReach::new(permissions),
             Arc::default(),
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test_case("maki.version.parse('1.2.3').major", "1" ; "version_parse")]
+    #[test_case("maki.version.cmp('1.2.3', '1.2.4')", "-1" ; "version_cmp")]
+    #[test_case("maki.version().major ~= nil", "true" ; "version_call")]
+    fn pure_helpers_need_no_permissions(call: &str, expected: &str) {
+        let lua = Lua::new();
+        lua.globals()
+            .set("maki", global(&lua, PluginPermissions::denied()))
+            .unwrap();
+        let result: String = lua
+            .load(format!("return tostring(({call}))"))
+            .eval()
+            .unwrap();
+        assert_eq!(result, expected);
+    }
+
+    /// Docs and registration live side by side; this test keeps them equal so
+    /// the generated reference can never drift from the real API.
+    #[test]
+    fn docs_match_registered_api() {
+        let lua = Lua::new();
+        let maki = global(&lua, PluginPermissions::trusted());
         let mut documented: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for module in api_docs() {
             if module.kind == DocKind::Table {

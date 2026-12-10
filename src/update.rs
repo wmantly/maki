@@ -1,13 +1,52 @@
-#[cfg(unix)]
-use std::ffi::CString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use maki_storage::paths::canonicalize_clean;
+use maki_storage::stdin;
 use maki_storage::version::{self, VersionError};
 use maki_storage::{StateDir, StorageError};
 
+#[cfg(not(windows))]
+const INSTALLER: Installer = Installer {
+    url: "https://maki.sh/install.sh",
+    lang: "bash",
+    suffix: ".sh",
+    program: "sh",
+    args: &[],
+};
+#[cfg(windows)]
+const INSTALLER: Installer = Installer {
+    url: "https://maki.sh/install.ps1",
+    lang: "powershell",
+    // PowerShell's -File refuses scripts that don't end in .ps1.
+    suffix: ".ps1",
+    program: "powershell",
+    args: &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
+};
+
+/// The fork releases its own binaries, so the updater fetches the fork's
+/// install script: the upstream one would replace an anchor-capable binary
+/// with one that cannot parse the `anchor` config.
+#[cfg(not(windows))]
+fn installer_url() -> String {
+    version::install_script_url()
+}
+#[cfg(windows)]
+fn installer_url() -> String {
+    INSTALLER.url.to_owned()
+}
+
 const BACKUP_FILENAME: &str = "maki_backup";
 const INSTALL_DIR_ENV: &str = "MAKI_INSTALL_DIR";
+
+struct Installer {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    url: &'static str,
+    lang: &'static str,
+    suffix: &'static str,
+    program: &'static str,
+    args: &'static [&'static str],
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
@@ -15,7 +54,7 @@ pub enum UpdateError {
     Fetch {
         url: String,
         #[source]
-        source: isahc::Error,
+        source: reqwest::Error,
     },
 
     #[error("failed to determine current binary path: {0}")]
@@ -52,22 +91,25 @@ pub enum UpdateError {
 
     #[error("failed to check latest version: {0}")]
     VersionCheck(#[from] VersionError),
+
+    #[error("maki was installed through an external package manager and cannot {0} itself")]
+    Disabled(&'static str),
 }
 
-fn fetch_script() -> Result<String, UpdateError> {
-    use isahc::ReadResponseExt;
-    let url = version::install_script_url();
-    isahc::get(&url)
-        .and_then(|mut r| r.text().map_err(Into::into))
-        .map_err(|source| UpdateError::Fetch {
-            url: url.clone(),
-            source,
-        })
-        .or_else(|e| {
-            version::curl_fetch(&url)
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .map_err(|_| e)
-        })
+async fn fetch_script() -> Result<String, UpdateError> {
+    let url = installer_url();
+    let fetch = |source| UpdateError::Fetch {
+        url: url.clone(),
+        source,
+    };
+    let response = version::client()
+        .build()
+        .map_err(fetch)?
+        .get(&url)
+        .send()
+        .await
+        .map_err(fetch)?;
+    response.text().await.map_err(fetch)
 }
 
 /// Where `maki update` keeps the binary it replaced, for `maki rollback`.
@@ -84,13 +126,24 @@ fn backup_binary(exe_path: &Path, backup_path: &Path) -> Result<(), UpdateError>
 }
 
 fn execute_script(script: &str, install_dir: &Path) -> Result<(), UpdateError> {
-    let mut tmp = tempfile::NamedTempFile::new().map_err(UpdateError::WriteScript)?;
+    let mut tmp = tempfile::Builder::new()
+        .suffix(INSTALLER.suffix)
+        .tempfile()
+        .map_err(UpdateError::WriteScript)?;
     tmp.write_all(script.as_bytes())
         .map_err(UpdateError::WriteScript)?;
     tmp.flush().map_err(UpdateError::WriteScript)?;
 
-    let status = std::process::Command::new("sh")
-        .arg(tmp.path())
+    // Close our handle before spawning: on Windows, powershell -File refuses to
+    // open the script while we still hold it open for write ("The process
+    // cannot access the file ... it is being used by another process"), so
+    // every `maki update` on Windows fails. TempPath still deletes the file
+    // when dropped.
+    let tmp_path = tmp.into_temp_path();
+
+    let status = std::process::Command::new(INSTALLER.program)
+        .args(INSTALLER.args)
+        .arg(tmp_path.as_os_str())
         .env(INSTALL_DIR_ENV, install_dir)
         .status()
         .map_err(UpdateError::ExecScript)?;
@@ -102,8 +155,10 @@ fn execute_script(script: &str, install_dir: &Path) -> Result<(), UpdateError> {
 }
 
 fn current_exe_resolved() -> Result<PathBuf, UpdateError> {
+    // canonicalize_clean drops the `\\?\` prefix Windows adds. Otherwise it leaks
+    // into MAKI_INSTALL_DIR and install.ps1 adds a second, duplicate PATH entry.
     std::env::current_exe()
-        .and_then(|p| p.canonicalize())
+        .map(|p| canonicalize_clean(&p))
         .map_err(UpdateError::CurrentExe)
 }
 
@@ -112,15 +167,26 @@ fn needs_sudo(path: &Path) -> bool {
     let Some(dir) = path.parent() else {
         return false;
     };
-    let Ok(cpath) = CString::new(dir.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    unsafe { libc::access(cpath.as_ptr(), libc::W_OK) != 0 }
+    rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_err()
 }
 
 #[cfg(not(unix))]
 fn needs_sudo(_path: &Path) -> bool {
     false
+}
+
+/// Windows won't overwrite a running exe, but it will rename one. So rollback
+/// parks the live maki.exe as maki.exe.old, the same trick install.ps1 uses.
+#[cfg(windows)]
+fn move_exe_aside(exe_path: &Path) -> Option<PathBuf> {
+    let old = exe_path.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(exe_path, &old).ok().map(|()| old)
+}
+
+#[cfg(not(windows))]
+fn move_exe_aside(_exe_path: &Path) -> Option<PathBuf> {
+    None
 }
 
 fn restore_backup(backup_path: &Path, exe_path: &Path) -> Result<(), UpdateError> {
@@ -149,23 +215,33 @@ fn restore_backup(backup_path: &Path, exe_path: &Path) -> Result<(), UpdateError
         }
     } else {
         std::fs::copy(backup_path, &tmp).map_err(err)?;
-        std::fs::rename(&tmp, exe_path).map_err(err)?;
+        let moved_aside = move_exe_aside(exe_path);
+        if let Err(e) = std::fs::rename(&tmp, exe_path) {
+            if let Some(old) = moved_aside {
+                let _ = std::fs::rename(old, exe_path);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err(e));
+        }
     }
     Ok(())
 }
 
-fn prompt_yes(install_dir: &Path) -> bool {
+async fn prompt_yes(install_dir: &Path) -> bool {
     eprint!(
         "Install to {} and run this script? [y/N] ",
         install_dir.display()
     );
     let _ = std::io::stderr().flush();
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input).is_ok() && input.trim().eq_ignore_ascii_case("y")
+    matches!(stdin::read_line().await, Ok(Some(answer)) if answer.trim().eq_ignore_ascii_case("y"))
 }
 
-pub fn update(skip_confirm: bool, no_color: bool) -> Result<(), UpdateError> {
-    let latest = version::fetch_latest()?;
+pub async fn update(skip_confirm: bool, no_color: bool) -> Result<(), UpdateError> {
+    if version::UPDATE_DISABLED {
+        return Err(UpdateError::Disabled("update"));
+    }
+
+    let latest = version::fetch_latest().await?;
     if !version::is_newer(&latest, version::CURRENT) {
         println!("Already up to date (v{})", version::CURRENT);
         return Ok(());
@@ -189,15 +265,15 @@ pub fn update(skip_confirm: bool, no_color: bool) -> Result<(), UpdateError> {
     };
     let backup_path = backup_path()?;
 
-    let script = fetch_script()?;
+    let script = fetch_script().await?;
 
     if no_color {
         println!("{script}");
     } else {
-        println!("{}", maki_ui::highlight_ansi("bash", &script));
+        println!("{}", maki_ui::highlight_ansi(INSTALLER.lang, &script));
     }
 
-    if !skip_confirm && !prompt_yes(&install_dir) {
+    if !skip_confirm && !prompt_yes(&install_dir).await {
         println!("Aborted.");
         return Ok(());
     }
@@ -215,6 +291,10 @@ pub fn update(skip_confirm: bool, no_color: bool) -> Result<(), UpdateError> {
 }
 
 pub fn rollback() -> Result<(), UpdateError> {
+    if version::UPDATE_DISABLED {
+        return Err(UpdateError::Disabled("roll back"));
+    }
+
     let exe_path = current_exe_resolved()?;
     let backup_path = backup_path()?;
 
@@ -227,4 +307,41 @@ pub fn rollback() -> Result<(), UpdateError> {
     println!("Restored previous version.");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_case::test_case;
+
+    const CURRENT_EXE_CONTENT: &str = "current_version";
+    const BACKUP_EXE_CONTENT: &str = "backup_version";
+    const STALE_OLD_CONTENT: &str = "stale_old_version";
+
+    #[test_case(false; "clean")]
+    #[test_case(true; "with_stale_old_file")]
+    fn restore_backup_replaces_exe(has_stale_old: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_path = dir.path().join("maki.exe");
+        let backup_path = dir.path().join("maki_backup");
+        let old_path = exe_path.with_extension("exe.old");
+
+        std::fs::write(&exe_path, CURRENT_EXE_CONTENT).unwrap();
+        std::fs::write(&backup_path, BACKUP_EXE_CONTENT).unwrap();
+        if has_stale_old {
+            std::fs::write(&old_path, STALE_OLD_CONTENT).unwrap();
+        }
+
+        restore_backup(&backup_path, &exe_path).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&exe_path).unwrap(),
+            BACKUP_EXE_CONTENT
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            std::fs::read_to_string(&old_path).unwrap(),
+            CURRENT_EXE_CONTENT
+        );
+    }
 }

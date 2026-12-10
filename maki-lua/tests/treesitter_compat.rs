@@ -56,6 +56,12 @@ assert(sp_row == 0, "start row should be 0")
 local ep_row, ep_col, ep_byte = root:end_()
 assert(ep_row > 0, "end row should be > 0")
 
+local sr, sc, er, ec = root:range()
+assert(sr == sp_row and sc == sp_col and er == ep_row and ec == ep_col)
+local sr, sc, sb, er, ec, eb = root:range(true)
+assert(sr == sp_row and sc == sp_col and sb == sp_byte)
+assert(er == ep_row and ec == ep_col and eb == ep_byte)
+
 assert(root:named() == true)
 assert(root:has_error() == false)
 assert(root:sexpr():sub(1, 12) == "(source_file")
@@ -141,6 +147,35 @@ assert(match_count > 0, "should find at least one match")
 "#
     );
     run_lua(&host, "iter_matches", &src);
+}
+
+#[test]
+fn query_max_start_depth_skips_nested_matches() {
+    let (_reg, host) = setup();
+    let src = r#"
+local source = "fn outer() { fn inner() {} }"
+local root = maki.treesitter.get_parser(source, "rust"):parse()[1]:root()
+local query = maki.treesitter.query.parse("rust", "(function_item name: (identifier) @name)")
+
+local function names(opts)
+    local found = {}
+    for _, captures in query:iter_matches(root, source, nil, nil, opts) do
+        found[#found + 1] = maki.treesitter.get_node_text(captures[1][1], source)
+    end
+    return table.concat(found, ",")
+end
+
+assert(names() == "outer,inner", names())
+assert(names({ max_start_depth = 1 }) == "outer", names({ max_start_depth = 1 }))
+assert(names({ max_start_depth = 0 }) == "", names({ max_start_depth = 0 }))
+
+local captured = 0
+for _ in query:iter_captures(root, source, nil, nil, { max_start_depth = 1 }) do
+    captured = captured + 1
+end
+assert(captured == 1, captured)
+"#;
+    run_lua(&host, "max_start_depth", src);
 }
 
 #[test]

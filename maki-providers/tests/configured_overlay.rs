@@ -4,22 +4,20 @@
 //! because the config is read from the process-wide home directory: each case
 //! needs its own, and `cargo nextest` is what gives a test its own process.
 
+use std::fs;
+
 use maki_config::providers::Protocol;
 use maki_providers::Timeouts;
 use maki_providers::plugin::{
     self, DeclAuthority, PlanDecl, ProviderDecl, RegisterError, Registration,
 };
 use maki_providers::spec::Owner;
+use maki_providers::test_support::isolated_home;
+use maki_storage::StateDir;
+use maki_storage::auth::{ProviderCredentials, save_provider_credentials};
+use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
-
-const HOME_VARS: &[&str] = &[
-    "HOME",
-    "XDG_STATE_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-];
 
 const PROVIDERS_FILE: &str = "providers.toml";
 
@@ -38,7 +36,6 @@ const CONFIGURED_URL: &str = "https://configured.example/v1";
 const OWN_HOST: &str = "declared.example";
 const OWN_DISPLAY_NAME: &str = "Configured";
 
-const TEMPDIR_FAILED: &str = "no temporary state directory";
 const CONFIG_DIR_FAILED: &str = "the isolated config directory did not resolve";
 const WRITE_FAILED: &str = "providers.toml could not be written";
 const PROVIDER_LOST: &str = "a providers.toml overlay took the slug off its declaration";
@@ -53,12 +50,9 @@ const PLAN_KEY_ENV: &str = "MAKI_TEST_PLANNED_PROVIDER_KEY";
 /// path resolution says it lives, so a test can never quietly write somewhere
 /// nothing reads.
 fn isolated(providers_toml: &str) -> TempDir {
-    let dir = TempDir::new().expect(TEMPDIR_FAILED);
-    for var in HOME_VARS {
-        unsafe { std::env::set_var(var, dir.path()) };
-    }
+    let dir = isolated_home();
     let config = maki_storage::paths::config_dir().expect(CONFIG_DIR_FAILED);
-    std::fs::write(config.join(PROVIDERS_FILE), providers_toml).expect(WRITE_FAILED);
+    fs::write(config.join(PROVIDERS_FILE), providers_toml).expect(WRITE_FAILED);
     dir
 }
 
@@ -85,6 +79,7 @@ fn load_bundled() {
     plugin::register(
         declaration(DECLARED_SLUG, DECLARED_DISPLAY_NAME, DECLARED_HOST),
         DeclAuthority::Bundled,
+        &[],
     )
     .expect(PROVIDER_LOST);
     plugin::commit_load();
@@ -140,6 +135,7 @@ fn a_bad_header_on_a_bundled_slug_fails_only_its_build() {
 /// With `plan = "..."` the user picks, but the plugin wrote every origin on
 /// the menu. So the origin is only trusted when maki itself wrote it.
 #[test_case(DeclAuthority::ThirdParty, false ; "third_party")]
+#[test_case(DeclAuthority::Config, false ; "config")]
 #[test_case(DeclAuthority::Bundled, true ; "bundled")]
 fn a_planned_origin_is_vouched_only_for_a_bundled_declaration(
     authority: DeclAuthority,
@@ -158,7 +154,11 @@ fn a_planned_origin_is_vouched_only_for_a_bundled_declaration(
         login_url: None,
     }];
     plugin::begin_load();
-    plugin::register(reg, authority).expect(PROVIDER_LOST);
+    let grant = match authority {
+        DeclAuthority::ThirdParty => vec![DECLARED_SLUG.to_owned()],
+        DeclAuthority::Bundled | DeclAuthority::Config => Vec::new(),
+    };
+    plugin::register(reg, authority, &grant).expect(PROVIDER_LOST);
     plugin::commit_load();
 
     assert_eq!(
@@ -177,9 +177,85 @@ fn a_slug_providers_toml_defines_is_still_refused() {
     let error = plugin::register(
         declaration(OWN_SLUG, OWN_DISPLAY_NAME, OWN_HOST),
         DeclAuthority::ThirdParty,
+        &[OWN_SLUG.to_owned()],
     )
     .unwrap_err();
     plugin::commit_load();
 
     assert!(matches!(error, RegisterError::ConfiguredSlug(_)), "{error}");
+}
+
+const CATALOG_SLUG: &str = "takeover-catalog";
+const CATALOG_FILE: &str = "models-dev-catalog.json";
+const SAVED_KEY: &str = "sk-takeover";
+const SAVED_BEARER: &str = "Bearer sk-takeover";
+const KEY_ENV: &str = "MAKI_TEST_TAKEOVER_CATALOG_KEY";
+const CREDENTIALS_LOST: &str = "the takeover must hand the plugin the saved key";
+
+/// The takeover's whole point, and its risk: `maki auth login` saved the key
+/// under the slug, and the plugin that replaced the catalog provider sends it.
+fn saved_catalog_key() -> TempDir {
+    let home = isolated("");
+    let cache = maki_storage::paths::cache_dir().unwrap();
+    fs::write(
+        cache.join(CATALOG_FILE),
+        json!({
+            CATALOG_SLUG: {
+                "npm": "@ai-sdk/openai-compatible",
+                "api": DECLARED_URL,
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    save_provider_credentials(
+        &StateDir::resolve().unwrap(),
+        CATALOG_SLUG,
+        &ProviderCredentials {
+            api_key: SAVED_KEY.into(),
+            host: None,
+        },
+    )
+    .unwrap();
+    unsafe { std::env::remove_var(KEY_ENV) };
+    home
+}
+
+#[test]
+fn a_taken_over_slugs_saved_key_becomes_the_plugins() {
+    let _home = saved_catalog_key();
+    let mut reg = declaration(CATALOG_SLUG, DECLARED_DISPLAY_NAME, DECLARED_HOST);
+    reg.decl.api_key_env = Some(KEY_ENV.to_owned());
+    plugin::begin_load();
+    plugin::register(reg, DeclAuthority::ThirdParty, &[CATALOG_SLUG.to_owned()])
+        .expect(CREDENTIALS_LOST);
+    plugin::commit_load();
+
+    let auth = plugin::resolved_auth(CATALOG_SLUG).expect(CREDENTIALS_LOST);
+    assert_eq!(auth.header("authorization"), Some(SAVED_BEARER));
+}
+
+/// A v0.6.4 `plugin =` selection in `providers.toml` keeps the slug owned by
+/// the named package, so the catalog client cannot take it over and receive
+/// the saved key. The load warns the user to migrate.
+const LEGACY_SLUG: &str = "legacy-selected";
+const LEGACY_PACKAGE: &str = "legacy-package";
+const LEGACY_OWNED: &str = "a legacy selection keeps its slug owned";
+const LEGACY_WARNED: &str = "a legacy selection warns the user to migrate";
+
+#[test]
+fn a_legacy_plugin_selection_keeps_the_slug_owned() {
+    let _home = isolated(&format!("[{LEGACY_SLUG}]\nplugin = \"{LEGACY_PACKAGE}\"\n"));
+
+    plugin::begin_load();
+    let warnings = plugin::keep_legacy_selections();
+    plugin::commit_load();
+
+    assert!(plugin::owns_slug(LEGACY_SLUG), "{LEGACY_OWNED}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(LEGACY_SLUG) && w.contains(LEGACY_PACKAGE)),
+        "{LEGACY_WARNED}: {warnings:?}"
+    );
 }

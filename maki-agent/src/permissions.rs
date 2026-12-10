@@ -4,13 +4,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use maki_config::{
-    DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionRule, PermissionTarget, PermissionsConfig,
-    ProjectConfig, ToolKey, append_permission_rule,
+    DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule, PermissionTarget,
+    PermissionsConfig, ProjectConfig, ToolKey, append_permission_rule,
 };
+use maki_storage::blocking;
+use maki_storage::id::SessionRef;
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{info, warn};
 
-use crate::{AgentEvent, EventSender};
+use crate::tools::PermissionScopes;
+use crate::tools::registry::BoxFuture;
+use crate::{AgentEvent, CancelToken, EventSender};
 
 pub const DEFAULT_DENY_GUIDANCE: &str =
     "Do not retry. Try a different approach or ask the user for guidance.";
@@ -25,9 +31,16 @@ pub const DECISION_SOURCE_USER_ONCE: &str = "user_once";
 pub const DECISION_SOURCE_USER_SESSION: &str = "user_session";
 pub const DECISION_SOURCE_USER_ALWAYS: &str = "user_always";
 pub const DECISION_SOURCE_USER_ABORT: &str = "user_abort";
+pub const DECISION_SOURCE_PLUGIN: &str = "plugin";
 
 const TASK_TOOL: &str = "task";
 const BASH_TOOL: &str = "bash";
+/// The bash plugin's directory under a session's plugin data dir.
+const BASH_PLUGIN_DIR: &str = "bash";
+const WEBFETCH_PLUGIN_DIR: &str = "webfetch";
+/// Plugins whose replies point the model at a file in their session data dir.
+const OUTPUT_PLUGIN_DIRS: [&str; 2] = [BASH_PLUGIN_DIR, WEBFETCH_PLUGIN_DIR];
+const READ_TOOL: &str = "read";
 
 /// Splits the ask id from the encoded answer on the answer channel. A control
 /// character cannot appear in a tool-use id, and the answer is the tail, so
@@ -90,6 +103,9 @@ pub struct PermissionError {
     scope: String,
     reason: String,
     guidance: Option<String>,
+    /// Set when a plugin denied the call. Its guidance can echo the very input
+    /// it judged, so the agent must not take it for the user's words.
+    plugin: Option<Arc<str>>,
 }
 
 impl std::fmt::Display for PermissionError {
@@ -99,30 +115,29 @@ impl std::fmt::Display for PermissionError {
             "{} `{}` ({}): {}.",
             PERMISSION_DENIED_PREFIX, self.tool, self.scope, self.reason
         )?;
-        if let Some(g) = &self.guidance {
-            write!(f, " User guidance: {}", g)
-        } else {
-            write!(f, " {}", DEFAULT_DENY_GUIDANCE)
+        match (&self.plugin, &self.guidance) {
+            (Some(p), Some(g)) => write!(f, " Plugin `{p}` denied it: {g}"),
+            (Some(p), None) => write!(f, " Plugin `{p}` denied it. {DEFAULT_DENY_GUIDANCE}"),
+            (None, Some(g)) => write!(f, " User guidance: {g}"),
+            (None, None) => write!(f, " {DEFAULT_DENY_GUIDANCE}"),
         }
     }
 }
 
 impl PermissionError {
-    fn new(tool: &str, scope: &str, reason: String) -> Self {
+    fn denied(
+        tool: &str,
+        scope: &str,
+        reason: String,
+        guidance: Option<String>,
+        plugin: Option<Arc<str>>,
+    ) -> Self {
         Self {
             tool: tool.to_string(),
             scope: scope.to_string(),
             reason,
-            guidance: None,
-        }
-    }
-
-    fn with_guidance(tool: &str, scope: &str, reason: String, guidance: String) -> Self {
-        Self {
-            tool: tool.to_string(),
-            scope: scope.to_string(),
-            reason,
-            guidance: Some(guidance),
+            guidance,
+            plugin,
         }
     }
 }
@@ -136,6 +151,9 @@ const ORIGIN_PLUGIN: &str = "a Lua plugin";
 
 const USER_REJECTED_REASON: &str = "rejected by the user";
 const PROMPT_UNANSWERED_REASON: &str = "permission prompt cancelled, unanswered";
+const UNATTENDED_REASON: &str =
+    "no one can answer a permission prompt in this session, so this call needs an allow rule";
+const PLUGIN_DENIED_REASON: &str = "denied by a plugin answering the prompt";
 
 fn deny_rule_reason(origin: &str, rule: &PermissionRule) -> String {
     match &rule.scope {
@@ -187,12 +205,16 @@ pub enum PermissionAnswer {
     DenyWithGuidance(String),
     DenyAlwaysProject,
     DenyAlwaysGlobal,
+    /// Nobody can see the prompt, so nobody will ever answer it: the asker
+    /// moved off its turn where no one watches.
+    Unattended,
 }
 
 impl PermissionAnswer {
     pub fn decision_source(&self) -> &'static str {
         match self {
             Self::AllowOnce | Self::Deny | Self::DenyWithGuidance(_) => DECISION_SOURCE_USER_ONCE,
+            Self::Unattended => DECISION_SOURCE_USER_ABORT,
             Self::AllowSession => DECISION_SOURCE_USER_SESSION,
             Self::AllowAlwaysProject
             | Self::AllowAlwaysGlobal
@@ -221,6 +243,7 @@ impl PermissionAnswer {
             Self::DenyWithGuidance(g) => format!("deny:{g}"),
             Self::DenyAlwaysProject => "deny_always_project".to_string(),
             Self::DenyAlwaysGlobal => "deny_always_global".to_string(),
+            Self::Unattended => "unattended".to_string(),
         }
     }
 
@@ -233,6 +256,7 @@ impl PermissionAnswer {
             "deny" => Some(Self::Deny),
             "deny_always_project" => Some(Self::DenyAlwaysProject),
             "deny_always_global" => Some(Self::DenyAlwaysGlobal),
+            "unattended" => Some(Self::Unattended),
             _ if s.starts_with("deny:") => {
                 let guidance = s.strip_prefix("deny:").unwrap();
                 if guidance.is_empty() {
@@ -289,6 +313,28 @@ impl TaggedAnswer {
     }
 }
 
+/// A plugin answering the prompt can only allow or deny this one call. The
+/// prompt's own answers save rules, and allowing `git status` for the session
+/// leaves a `git *` rule behind. A plugin giving that answer would let through
+/// a later `git push --force` it never got to see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerVerdict {
+    Allow,
+    Deny { guidance: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerAnswer {
+    pub plugin: Arc<str>,
+    pub verdict: LayerVerdict,
+}
+
+/// The plugins sitting in front of the permission prompt. `None` leaves the
+/// call to the prompt.
+pub trait PromptLayers: Sync {
+    fn answer<'a>(&'a self, scopes: &'a [String]) -> BoxFuture<'a, Option<LayerAnswer>>;
+}
+
 /// Permission rules declared by Lua plugins via
 /// `maki.api.register_permission_rule`, keyed by plugin name. Shared between
 /// the Lua runtime (writer, on plugin load/unload) and every
@@ -340,6 +386,10 @@ pub struct PermissionManager {
     cwd: PathBuf,
     project_config: ProjectConfig,
     plugin_rules: Arc<PluginRuleStore>,
+    /// Canonical root of the per-session plugin data dirs. It usually does
+    /// not exist yet, so a plain canonicalize would keep a symlinked state
+    /// dir as spelled. See [`Self::plugin_output_rules`].
+    plugin_data: Option<PathBuf>,
 }
 
 impl PermissionManager {
@@ -358,7 +408,7 @@ impl PermissionManager {
             .any(|r| matches!(r.tool, ToolKey::Wildcard) && r.effect == Effect::Deny);
         if has_wildcard_deny {
             warn!(
-                "wildcard deny detected — this blocks ALL tools including \
+                "wildcard deny detected: this blocks ALL tools including \
                  builtins (write/edit/multiedit/task). Use per-tool rules \
                  instead if you want selective access."
             );
@@ -369,7 +419,7 @@ impl PermissionManager {
             .any(|r| matches!(r.tool, ToolKey::Wildcard) && r.effect == Effect::Allow);
         if has_wildcard_allow {
             warn!(
-                "wildcard allow detected — this permits ALL tools including \
+                "wildcard allow detected: this permits ALL tools including \
                  write/edit/multiedit/task. Use per-tool rules \
                  instead if you want selective access."
             );
@@ -387,6 +437,9 @@ impl PermissionManager {
             cwd,
             project_config,
             plugin_rules,
+            plugin_data: maki_storage::paths::sessions_data_dir()
+                .ok()
+                .map(|dir| maki_storage::paths::canonical_key(&dir)),
         }
     }
 
@@ -406,7 +459,36 @@ impl PermissionManager {
             cwd: self.cwd.clone(),
             project_config: self.project_config.clone(),
             plugin_rules: Arc::clone(&self.plugin_rules),
+            plugin_data: self.plugin_data.clone(),
         }
+    }
+
+    /// Lets `read` into the calling session's own bash logs and fetched
+    /// pages, which those tools' replies point the model at. A subagent
+    /// shares its parent's session, so either side reads what the other
+    /// started. Other sessions' files, from this project or any other, get
+    /// the usual outside-project handling.
+    fn plugin_output_rules(
+        &self,
+        tool: &ToolKey,
+        session: Option<&SessionRef>,
+    ) -> Vec<PermissionRule> {
+        let (ToolKey::Native(name), Some(data), Some(session)) = (tool, &self.plugin_data, session)
+        else {
+            return Vec::new();
+        };
+        if name.as_ref() != READ_TOOL {
+            return Vec::new();
+        }
+        let session_dir = data.join(session.id().to_string());
+        OUTPUT_PLUGIN_DIRS
+            .iter()
+            .map(|plugin| PermissionRule {
+                tool: tool.clone(),
+                scope: Some(format!("{}/**", session_dir.join(plugin).display())),
+                effect: Effect::Allow,
+            })
+            .collect()
     }
 
     fn session_rules(&self) -> std::sync::MutexGuard<'_, Vec<PermissionRule>> {
@@ -427,9 +509,11 @@ impl PermissionManager {
         scopes: &[&str],
         force_prompt: bool,
         plan_path: Option<&Path>,
+        session_id: Option<&SessionRef>,
     ) -> PermissionCheck {
         let session = self.session_rules();
         let plugin = self.plugin_rules.snapshot();
+        let plugin_outputs = self.plugin_output_rules(tool, session_id);
 
         let gate = ApprovalGate::new(tool, plan_path);
 
@@ -448,7 +532,12 @@ impl PermissionManager {
                 .iter()
                 .map(|r| (ORIGIN_SESSION, r))
                 .chain(self.config_rules.iter().map(|r| (ORIGIN_CONFIG, r)))
-                .chain(self.builtin_rules.iter().map(|r| (ORIGIN_BUILTIN, r)))
+                .chain(
+                    self.builtin_rules
+                        .iter()
+                        .chain(&plugin_outputs)
+                        .map(|r| (ORIGIN_BUILTIN, r)),
+                )
                 .chain(plugin.iter().map(|r| (ORIGIN_PLUGIN, r)))
             {
                 let Some(approval) = rule_reach(&r.tool, tool) else {
@@ -462,16 +551,21 @@ impl PermissionManager {
                         info!(tool = %tool, scope = %scope, rule = ?r, "permission denied");
                         return PermissionCheck::Denied(deny_rule_reason(origin, r));
                     }
-                    Effect::Allow => has_allow |= gate.accepts(approval),
+                    // Only the builtin allow stops short of Maki's config. A
+                    // rule the user wrote or said yes to still covers it.
+                    Effect::Allow => {
+                        has_allow |= gate.accepts(approval)
+                            && !(origin == ORIGIN_BUILTIN
+                                && is_file_write(tool)
+                                && writes_maki_config(scope))
+                    }
                 }
             }
 
-            if has_allow {
-                // allow wins for this scope (no deny matched)
-            } else if !force_prompt {
+            // force_prompt: all scopes will be prompted anyway
+            if !has_allow && !force_prompt {
                 unclaimed_scopes.push(scope);
             }
-            // force_prompt: all scopes will be prompted anyway
         }
 
         if self.yolo.load(Ordering::Relaxed) && gate.accepts(Approval::Standing) {
@@ -493,13 +587,12 @@ impl PermissionManager {
         // A single non-plan scope means we must prompt for the rest.
         // Compared the way the write lands: `link/../plan.md` is the plan
         // file lexically but somewhere else once `link` is followed.
-        if !force_prompt && !pending.is_empty() {
+        if !force_prompt {
             let is_plan_write = plan_path.is_some_and(|pp| {
-                matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
-                    && {
-                        let plan = normalize_scope_prefix(pp);
-                        pending.iter().all(|s| normalize_scope_prefix(s) == plan)
-                    }
+                is_file_write(tool) && {
+                    let plan = normalize_scope_prefix(pp);
+                    pending.iter().all(|s| normalize_scope_prefix(s) == plan)
+                }
             });
             if is_plan_write {
                 return PermissionCheck::Allowed;
@@ -539,7 +632,7 @@ impl PermissionManager {
     }
 
     pub fn check(&self, tool: &ToolKey, scope: &str, plan_path: Option<&Path>) -> PermissionCheck {
-        self.check_inner(tool, &[scope], false, plan_path)
+        self.check_inner(tool, &[scope], false, plan_path, None)
     }
 
     pub fn check_multi(
@@ -549,7 +642,7 @@ impl PermissionManager {
         force_prompt: bool,
         plan_path: Option<&Path>,
     ) -> PermissionCheck {
-        self.check_inner(tool, scopes, force_prompt, plan_path)
+        self.check_inner(tool, scopes, force_prompt, plan_path, None)
     }
 
     pub fn add_session_rule(&self, rule: PermissionRule) {
@@ -637,7 +730,14 @@ impl PermissionManager {
         }
     }
 
-    pub fn apply_decision(&self, tool: &ToolKey, scopes: &[String], answer: &PermissionAnswer) {
+    /// Adds the answer's session rules and hands back what an always-answer
+    /// still has to write, so the caller can do that off the async workers.
+    fn apply_decision(
+        &self,
+        tool: &ToolKey,
+        scopes: &[String],
+        answer: &PermissionAnswer,
+    ) -> Option<PendingRules> {
         let resolved = if answer.is_allow() || tool.is_mcp() {
             // MCP scopes are always wildcarded — both allow and deny generalize to "*".
             // This makes session and persisted rules consistent: a deny on an MCP tool
@@ -650,7 +750,8 @@ impl PermissionManager {
         match answer {
             PermissionAnswer::AllowOnce
             | PermissionAnswer::Deny
-            | PermissionAnswer::DenyWithGuidance(_) => {}
+            | PermissionAnswer::DenyWithGuidance(_)
+            | PermissionAnswer::Unattended => None,
             PermissionAnswer::AllowSession => {
                 for s in &resolved {
                     self.add_session_rule(PermissionRule {
@@ -659,6 +760,7 @@ impl PermissionManager {
                         effect: Effect::Allow,
                     });
                 }
+                None
             }
             PermissionAnswer::AllowAlwaysProject
             | PermissionAnswer::AllowAlwaysGlobal
@@ -669,25 +771,26 @@ impl PermissionManager {
                 } else {
                     Effect::Deny
                 };
-                let target = self.persist_target(answer);
-                if target.is_none() {
-                    info!(
-                        tool = %tool,
-                        "project answer stays in this session because the folder is not trusted, the global answer is the one that lasts"
-                    );
-                }
                 for s in &resolved {
                     self.add_session_rule(PermissionRule {
                         tool: tool.clone(),
                         scope: Some(s.clone()),
                         effect,
                     });
-                    if let Some(target) = &target
-                        && let Err(e) = append_permission_rule(tool, Some(s), effect, target)
-                    {
-                        tracing::warn!(error = %e, "failed to persist permission rule");
-                    }
                 }
+                let Some(target) = self.persist_target(answer) else {
+                    info!(
+                        tool = %tool,
+                        "project answer stays in this session because the folder is not trusted, the global answer is the one that lasts"
+                    );
+                    return None;
+                };
+                Some(PendingRules {
+                    tool: tool.clone(),
+                    scopes: resolved,
+                    effect,
+                    target,
+                })
             }
         }
     }
@@ -701,7 +804,7 @@ impl PermissionManager {
         scopes: &[&str],
         plan_path: Option<&Path>,
     ) -> PermissionCheck {
-        match self.check_inner(tool, scopes, true, plan_path) {
+        match self.check_inner(tool, scopes, true, plan_path, None) {
             PermissionCheck::Denied(reason) => PermissionCheck::Denied(reason),
             PermissionCheck::Allowed | PermissionCheck::NeedsPrompt { .. } => {
                 PermissionCheck::NeedsPrompt {
@@ -714,40 +817,45 @@ impl PermissionManager {
     }
 
     /// `ask` is a plugin's reason to show this call to the user whatever the
-    /// rules say. See [`Self::check_escalated`].
+    /// rules say. See [`Self::check_escalated`]. `layers` may answer in the
+    /// user's place before the prompt opens, and the plugin that allowed the
+    /// call comes back so the caller can mark it.
+    ///
+    /// No `user_response_rx` means nobody is there to answer, like in `maki -p`
+    /// or a background session, so a prompt is denied instead of waiting forever.
     #[allow(clippy::too_many_arguments)]
     pub async fn enforce(
         &self,
         tool: &ToolKey,
-        scopes: &crate::tools::PermissionScopes,
+        scopes: &PermissionScopes,
+        session: Option<&SessionRef>,
         event_tx: &EventSender,
-        user_response_rx: Option<&smol::lock::Mutex<flume::Receiver<String>>>,
+        user_response_rx: Option<&AsyncMutex<UnboundedReceiver<String>>>,
         request_id: &str,
-        cancel: &crate::CancelToken,
+        cancel: &CancelToken,
         plan_path: Option<&Path>,
         ask: Option<&str>,
-    ) -> Result<(), PermissionError> {
+        layers: Option<&dyn PromptLayers>,
+    ) -> Result<Option<Arc<str>>, PermissionError> {
         let check = |tool: &ToolKey, scopes: &[&str], force_prompt: bool| match ask {
             Some(_) => self.check_escalated(tool, scopes, plan_path),
-            None => self.check_inner(tool, scopes, force_prompt, plan_path),
+            None => self.check_inner(tool, scopes, force_prompt, plan_path, session),
         };
         let scope_refs: Vec<&str> = scopes.scopes.iter().map(|s| s.as_str()).collect();
         let tool_string = tool.to_string();
         let scope_display = || scopes.scopes.join("; ");
         // Every deny is built here and every approval passes through
         // `allowed`, so reporting cannot drift from what the caller gets.
-        let deny = |source: &'static str, reason: String, guidance: Option<String>| {
+        let deny = |source: &'static str,
+                    reason: String,
+                    guidance: Option<String>,
+                    plugin: Option<Arc<str>>| {
             maki_otel::emit::tool_decision(&tool_string, maki_otel::emit::DECISION_REJECT, source);
-            match guidance {
-                Some(g) => {
-                    PermissionError::with_guidance(&tool_string, &scope_display(), reason, g)
-                }
-                None => PermissionError::new(&tool_string, &scope_display(), reason),
-            }
+            PermissionError::denied(&tool_string, &scope_display(), reason, guidance, plugin)
         };
         let allowed = |source: &'static str| {
             maki_otel::emit::tool_decision(&tool_string, maki_otel::emit::DECISION_ACCEPT, source);
-            Ok(())
+            Ok(None)
         };
         let by_rule = || {
             if self.yolo.load(Ordering::Relaxed) {
@@ -760,7 +868,7 @@ impl PermissionManager {
         let (pt, ps, force_prompt) = match check(tool, &scope_refs, scopes.force_prompt) {
             PermissionCheck::Allowed => return allowed(by_rule()),
             PermissionCheck::Denied(reason) => {
-                return Err(deny(DECISION_SOURCE_RULE, reason, None));
+                return Err(deny(DECISION_SOURCE_RULE, reason, None, None));
             }
             PermissionCheck::NeedsPrompt {
                 tool,
@@ -769,21 +877,59 @@ impl PermissionManager {
             } => (tool, scopes, force_prompt),
         };
 
+        // Asked before the prompt lock, so a slow layer never holds up a prompt
+        // the user could already answer, and before the missing channel check,
+        // since a run nobody watches is where a layer helps the most.
+        //
+        // An escalated call skips the layers. Another plugin's `tool.*.input`
+        // sent it to a human on purpose, and under yolo these are the only
+        // calls that get this far. Nothing is recorded, see `LayerVerdict`.
+        if ask.is_none()
+            && let Some(layers) = layers
+            && let Ok(Some(LayerAnswer { plugin, verdict })) = cancel.race(layers.answer(&ps)).await
+        {
+            return match verdict {
+                LayerVerdict::Allow => allowed(DECISION_SOURCE_PLUGIN).map(|_| Some(plugin)),
+                LayerVerdict::Deny { guidance } => Err(deny(
+                    DECISION_SOURCE_PLUGIN,
+                    PLUGIN_DENIED_REASON.to_owned(),
+                    guidance,
+                    Some(plugin),
+                )),
+            };
+        }
+
         let Some(rx) = user_response_rx else {
-            warn!(tool = %tool, scope = %scope_display(), "no permission response channel");
+            warn!(
+                tool = %tool,
+                scope = %scope_display(),
+                session = ?session,
+                request_id,
+                "denied a permission prompt nobody can answer"
+            );
             return Err(deny(
                 DECISION_SOURCE_USER_ABORT,
-                PROMPT_UNANSWERED_REASON.to_owned(),
+                UNATTENDED_REASON.to_owned(),
+                None,
                 None,
             ));
         };
 
-        let guard = rx.lock().await;
+        // A call moved to the background can stay parked on its ask across
+        // turns, so waiting for the channel must end with ours.
+        let Ok(mut guard) = cancel.race(rx.lock()).await else {
+            return Err(deny(
+                DECISION_SOURCE_USER_ABORT,
+                PROMPT_UNANSWERED_REASON.to_owned(),
+                None,
+                None,
+            ));
+        };
         let refs: Vec<&str> = ps.iter().map(|s| s.as_str()).collect();
         let (t2, s2) = match check(&pt, &refs, force_prompt) {
             PermissionCheck::Allowed => return allowed(by_rule()),
             PermissionCheck::Denied(reason) => {
-                return Err(deny(DECISION_SOURCE_RULE, reason, None));
+                return Err(deny(DECISION_SOURCE_RULE, reason, None, None));
             }
             PermissionCheck::NeedsPrompt { tool, scopes, .. } => (tool, scopes),
         };
@@ -799,9 +945,9 @@ impl PermissionManager {
         // wait continues: consuming it would approve or deny this tool on a
         // decision the user made about another one.
         let answer = loop {
-            let response = cancel.race(guard.recv_async()).await;
+            let response = cancel.race(guard.recv()).await;
             match response {
-                Ok(Ok(raw)) => match TaggedAnswer::decode(&raw) {
+                Ok(Some(raw)) => match TaggedAnswer::decode(&raw) {
                     Some(tagged) if tagged.request_id == request_id => break tagged.answer,
                     tagged => warn!(
                         tool = %tool,
@@ -811,12 +957,13 @@ impl PermissionManager {
                         "discarding a permission answer that does not name this request"
                     ),
                 },
-                Ok(Err(_)) => {
+                Ok(None) => {
                     drop(guard);
                     warn!(tool = %tool, scope = %scope_display(), "permission channel closed");
                     return Err(deny(
                         DECISION_SOURCE_USER_ABORT,
                         PROMPT_UNANSWERED_REASON.to_owned(),
+                        None,
                         None,
                     ));
                 }
@@ -826,13 +973,27 @@ impl PermissionManager {
                         DECISION_SOURCE_USER_ABORT,
                         PROMPT_UNANSWERED_REASON.to_owned(),
                         None,
+                        None,
                     ));
                 }
             }
         };
-        drop(guard);
 
-        self.apply_decision(&t2, &s2, &answer);
+        if answer == PermissionAnswer::Unattended {
+            return Err(deny(
+                DECISION_SOURCE_USER_ABORT,
+                UNATTENDED_REASON.to_owned(),
+                None,
+                None,
+            ));
+        }
+        // The session rules go in before the next ask can take the channel,
+        // so its re-check already sees them.
+        let saved = self.apply_decision(&t2, &s2, &answer);
+        drop(guard);
+        if let Some(saved) = saved {
+            saved.write().await;
+        }
         let source = answer.decision_source();
         if answer.is_allow() {
             allowed(source)
@@ -841,8 +1002,39 @@ impl PermissionManager {
                 source,
                 USER_REJECTED_REASON.to_owned(),
                 answer.guidance().map(String::from),
+                None,
             ))
         }
+    }
+}
+
+/// The rules an always-answer still has to save to a permissions file.
+struct PendingRules {
+    tool: ToolKey,
+    scopes: Vec<String>,
+    effect: Effect,
+    target: PermissionTarget,
+}
+
+impl PendingRules {
+    async fn write(self) {
+        blocking(move || {
+            for scope in &self.scopes {
+                if let Err(e) =
+                    append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
+                {
+                    warn!(
+                        error = %e,
+                        tool = %self.tool,
+                        scope = %scope,
+                        effect = ?self.effect,
+                        target = ?self.target,
+                        "failed to persist permission rule"
+                    );
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -890,6 +1082,23 @@ fn rule_matches_scope(rule: &PermissionRule, scope: &str) -> bool {
 /// exists — both are `canonical_key`'s job.
 fn normalize_scope_prefix(path: impl AsRef<Path>) -> PathBuf {
     maki_storage::paths::canonical_key(path.as_ref())
+}
+
+fn is_file_write(tool: &ToolKey) -> bool {
+    matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
+}
+
+/// Any `.maki` folder (a nested project loads its own) and the global config
+/// dir. Files there run at startup or decide what runs without asking, so
+/// text the agent happens to read must never change them quietly. The path
+/// is checked as spelled too, because `.maki` itself can be a symlink.
+fn writes_maki_config(scope: &str) -> bool {
+    let landing = normalize_scope_prefix(scope);
+    let in_project_dir = |path: &Path| path.components().any(|c| c.as_os_str() == PROJECT_DIR);
+    in_project_dir(Path::new(scope))
+        || in_project_dir(&landing)
+        || maki_storage::paths::config_dir()
+            .is_ok_and(|dir| landing.starts_with(normalize_scope_prefix(dir)))
 }
 
 /// Whether a pattern might cover every scope, the question behind refusing a
@@ -1002,7 +1211,9 @@ pub fn generalized_scopes(tool: &ToolKey, scopes: &[String]) -> Vec<String> {
 fn generalize_scope(tool: &ToolKey, scope: &str) -> String {
     match tool {
         ToolKey::Native(name) if name.as_ref() == BASH_TOOL => generalize_bash_segment(scope),
-        ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()) => {
+        // A yes to one config file stays on that file. Widened to `.maki/**`,
+        // allowing `mcp.toml` once would quietly allow `init.lua` as well.
+        _ if is_file_write(tool) && !writes_maki_config(scope) => {
             format!("{}/**", write_rule_dir(scope).display())
         }
         // MCP tool calls have a scope equal to the JSON-stringified input.
@@ -1037,7 +1248,10 @@ fn write_rule_dir(scope: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Envelope;
+    use maki_config::project::{self, TrustMode};
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     const PLAN_FILE: &str = "/home/user/.local/state/maki/plans/test.md";
     const TEST_CWD: &str = "/tmp";
@@ -1053,11 +1267,20 @@ mod tests {
     const ALLOWED: &str = "allowed";
     const DENIED: &str = "denied";
     const PROMPTS: &str = "prompts";
-    const PROJECT_DIR: &str = ".maki";
     const PROJECT_PERMISSIONS: &str = ".maki/permissions.toml";
+    const SESSIONS_DATA_DIR: &str = "sessions/data";
+    const BASH_LOG: &str = "call.log";
+    const OWN_SESSION: &str = "{own}";
+    const OTHER_SESSION: &str = "{other}";
     #[cfg(unix)]
     const OUTSIDE_WRITES: [&str; 2] = ["/etc/passwd", "~/.bashrc"];
+    #[cfg(unix)]
+    const NESTED_DIR: &str = "nested/";
     const OUTSIDE_SCOPES: [&str; 3] = ["/etc/passwd", "~/.bashrc", "cargo test"];
+    const BACK_TO_BACK_ASKS: [(&str, &str, &str); 2] = [
+        ("toolu_cargo", "cargo test", "cargo *"),
+        ("toolu_git", "git status", "git *"),
+    ];
 
     fn outcome(check: PermissionCheck) -> &'static str {
         match check {
@@ -1104,13 +1327,71 @@ mod tests {
         }
     }
 
+    /// `--trust`, the grant that reads and writes no state directory.
+    fn session_trusted(cwd: &Path) -> ProjectConfig {
+        project::resolve_noninteractive(cwd, TrustMode::Session).project_config
+    }
+
     fn mgr_with(config: PermissionsConfig, cwd: PathBuf) -> PermissionManager {
-        let project_config = ProjectConfig::for_project(&cwd);
+        let project_config = session_trusted(&cwd);
         PermissionManager::new(config, cwd, project_config, Arc::default())
     }
 
     fn default_mgr() -> PermissionManager {
         mgr_with(PermissionsConfig::default(), PathBuf::from("/tmp"))
+    }
+
+    #[tokio::test]
+    async fn unattended_denies_prompt_without_parking() {
+        let (event_tx, events) = unbounded_channel();
+        let err = default_mgr()
+            .enforce(
+                &ToolKey::native(BASH_TOOL),
+                &PermissionScopes::single("cargo test".to_owned()),
+                None,
+                &EventSender::new(event_tx, 0),
+                None,
+                TAGGED_REQUEST_ID,
+                &CancelToken::none(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.reason, UNATTENDED_REASON);
+        assert!(events.is_empty(), "no prompt may go out");
+    }
+
+    /// The asker moved where nobody watches, so whoever dropped its prompt
+    /// answers that nobody will, and the call needs an allow rule instead.
+    #[tokio::test]
+    async fn an_unattended_answer_denies_like_a_missing_channel() {
+        let (event_tx, _events) = unbounded_channel();
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        answer_tx
+            .send(TaggedAnswer::new(TAGGED_REQUEST_ID, PermissionAnswer::Unattended).encode())
+            .unwrap();
+
+        let err = default_mgr()
+            .enforce(
+                &ToolKey::native(BASH_TOOL),
+                &PermissionScopes::single("cargo test".to_owned()),
+                None,
+                &EventSender::new(event_tx, 0),
+                Some(&answers),
+                TAGGED_REQUEST_ID,
+                &CancelToken::none(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.reason, UNATTENDED_REASON);
     }
 
     fn plugin_edit_rule(scope: &str, effect: Effect) -> PermissionRule {
@@ -1208,14 +1489,17 @@ mod tests {
         assert_universal_invariant(pattern);
     }
 
-    /// `link` points four levels deeper, so the `..` that reach the root
-    /// lexically stop inside the tempdir once the symlink is followed. Allowing
-    /// it grants only that subtree, denying it still denies everything.
+    /// `link` points deeper than the tempdir sits below the root, so the `..`
+    /// that reach the root lexically stop inside the tempdir once the symlink
+    /// is followed, however deep the platform's tempdir is. Allowing it grants
+    /// only that subtree, denying it still denies everything.
     #[test]
     #[cfg(unix)]
     fn lexical_root_through_symlink_is_refused_but_grants_only_its_subtree() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("a/b/c/d");
+        let real = dir
+            .path()
+            .join(NESTED_DIR.repeat(normal_depth(dir.path()) + 2));
         std::fs::create_dir_all(&real).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -1330,6 +1614,90 @@ mod tests {
             default_mgr().check(&ToolKey::native(tool), scope, None),
             PermissionCheck::Allowed
         )
+    }
+
+    fn mgr_with_bash_logs(state: &Path) -> PermissionManager {
+        let mut mgr = default_mgr();
+        mgr.plugin_data = Some(maki_storage::paths::canonical_key(
+            &state.join(SESSIONS_DATA_DIR),
+        ));
+        mgr
+    }
+
+    /// Through `enforce` with nobody to answer, so only an allow gets through.
+    async fn read_allowed(
+        mgr: &PermissionManager,
+        path: &Path,
+        session: Option<&SessionRef>,
+    ) -> bool {
+        let (guard, _events) = crate::event_stream();
+        mgr.enforce(
+            &ToolKey::native(READ_TOOL),
+            &PermissionScopes::single(path.to_string_lossy().into_owned()),
+            session,
+            &guard.sender(0),
+            None,
+            TAGGED_REQUEST_ID,
+            &CancelToken::none(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .is_ok()
+    }
+
+    #[test_case("{own}/bash/call.log" => true ; "own_log")]
+    #[test_case("{own}/bash/call.log.1" => true ; "own_rotated_log")]
+    #[test_case("{own}/webfetch/page.md" => true ; "own_fetched_page")]
+    #[test_case("{other}/webfetch/page.md" => false ; "another_sessions_page")]
+    #[test_case("{own}/notes/scratch.md" => false ; "another_plugin_dir")]
+    #[test_case("{other}/bash/call.log" => false ; "another_sessions_log")]
+    #[test_case("{own}/../{other}/bash/call.log" => false ; "dotdot_into_another_session")]
+    #[test_case("{own}_sibling/bash/call.log" => false ; "sibling_of_own_dir")]
+    #[test_case("call.log" => false ; "data_root")]
+    #[tokio::test]
+    async fn read_of_bash_logs_is_allowed_only_for_the_calling_session(relative: &str) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = SessionRef::generate();
+        let other = SessionRef::generate();
+        let relative = relative
+            .replace(OWN_SESSION, &own.id().to_string())
+            .replace(OTHER_SESSION, &other.id().to_string());
+        let path = tmp.path().join(SESSIONS_DATA_DIR).join(relative);
+        read_allowed(&mgr_with_bash_logs(tmp.path()), &path, Some(&own)).await
+    }
+
+    #[tokio::test]
+    async fn read_of_bash_logs_without_a_session_is_not_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = SessionRef::generate();
+        let log = maki_storage::paths::session_data_dir(tmp.path(), session.id())
+            .join(BASH_PLUGIN_DIR)
+            .join(BASH_LOG);
+        let mgr = mgr_with_bash_logs(tmp.path());
+        assert!(read_allowed(&mgr, &log, Some(&session)).await);
+        assert!(!read_allowed(&mgr, &log, None).await);
+    }
+
+    #[test_case(true ; "read_through_the_link")]
+    #[test_case(false ; "read_through_the_target")]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_output_rules_resolve_a_symlinked_state_dir(through_link: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("state");
+        let link = tmp.path().join("state_link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let session = SessionRef::generate();
+
+        let mgr = mgr_with_bash_logs(&link);
+        let state = if through_link { link } else { real };
+        let log = maki_storage::paths::session_data_dir(&state, session.id())
+            .join(BASH_PLUGIN_DIR)
+            .join(BASH_LOG);
+        assert!(read_allowed(&mgr, &log, Some(&session)).await, "{log:?}");
     }
 
     #[test]
@@ -1475,7 +1843,8 @@ mod tests {
     #[test_case(PermissionAnswer::DenyAlwaysProject, false, true ; "deny_is_written_when_trusted")]
     #[test_case(PermissionAnswer::AllowAlwaysProject, true, false ; "allow_stays_in_the_session_when_untrusted")]
     #[test_case(PermissionAnswer::DenyAlwaysProject, false, false ; "deny_stays_in_the_session_when_untrusted")]
-    fn project_answer_is_written_only_in_a_trusted_folder(
+    #[tokio::test]
+    async fn project_answer_is_written_only_in_a_trusted_folder(
         answer: PermissionAnswer,
         allowed: bool,
         trusted: bool,
@@ -1485,14 +1854,18 @@ mod tests {
             PermissionsConfig::default(),
             project.path().to_path_buf(),
             if trusted {
-                ProjectConfig::for_project(project.path())
+                session_trusted(project.path())
             } else {
                 ProjectConfig::discover(project.path())
             },
             Arc::default(),
         );
 
-        mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer);
+        if let Some(saved) =
+            mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer)
+        {
+            saved.write().await;
+        }
 
         assert_eq!(mgr.session_rules_snapshot().len(), 1);
         assert_eq!(project.path().join(PROJECT_DIR).exists(), trusted);
@@ -1501,6 +1874,86 @@ mod tests {
         assert_eq!(matches!(check, PermissionCheck::Allowed), allowed);
         assert_eq!(matches!(check, PermissionCheck::Denied(_)), !allowed);
     }
+
+    #[test_case(".maki/permissions.toml", PROMPTS ; "gated_file")]
+    #[test_case(".maki/lua/helpers.lua", PROMPTS ; "required_module")]
+    #[test_case("vendor/lib/.maki/init.lua", PROMPTS ; "nested_project")]
+    #[test_case(".maki-notes/todo.md", ALLOWED ; "lookalike_folder")]
+    fn builtin_cwd_allow_stops_at_maki_config(path: &str, expected: &str) {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let scope = project.path().join(path);
+        let check = mgr.check(&ToolKey::native("write"), &scope.to_string_lossy(), None);
+        assert_eq!(outcome(check), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_cwd_allow_stops_at_maki_config_through_a_symlink() {
+        let project = tempfile::tempdir().unwrap();
+        let maki_dir = project.path().join(PROJECT_DIR);
+        std::fs::create_dir(&maki_dir).unwrap();
+        let link = project.path().join("config");
+        std::os::unix::fs::symlink(&maki_dir, &link).unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let check = mgr.check(
+            &ToolKey::native("write"),
+            &link.join("init.lua").to_string_lossy(),
+            None,
+        );
+        assert_eq!(outcome(check), PROMPTS);
+    }
+
+    /// A session started in `~` has the global config dir inside its cwd.
+    #[test]
+    fn builtin_cwd_allow_stops_at_the_global_config_dir() {
+        let config = maki_storage::paths::config_dir().unwrap();
+        let mgr = mgr_with(
+            PermissionsConfig::default(),
+            config.parent().unwrap().to_path_buf(),
+        );
+        let check = mgr.check(
+            &ToolKey::native("write"),
+            &config.join("init.lua").to_string_lossy(),
+            None,
+        );
+        assert_eq!(outcome(check), PROMPTS);
+    }
+
+    #[test]
+    fn explicit_rule_still_allows_maki_config() {
+        let project = tempfile::tempdir().unwrap();
+        let gated = project.path().join(PROJECT_PERMISSIONS);
+        let rule = PermissionRule {
+            tool: ToolKey::native("write"),
+            scope: Some(gated.display().to_string()),
+            effect: Effect::Allow,
+        };
+        let mgr = mgr_with(make_config(vec![rule]), project.path().to_path_buf());
+        let check = mgr.check(&ToolKey::native("write"), &gated.to_string_lossy(), None);
+        assert_eq!(outcome(check), ALLOWED);
+    }
+
+    #[test]
+    fn answer_on_maki_config_covers_only_that_file() {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let write = ToolKey::native("write");
+        let maki_dir = project.path().join(PROJECT_DIR);
+        let mcp = maki_dir.join("mcp.toml").to_string_lossy().into_owned();
+        let saved = mgr
+            .apply_decision(
+                &write,
+                std::slice::from_ref(&mcp),
+                &PermissionAnswer::AllowAlwaysGlobal,
+            )
+            .expect("an always answer is saved");
+        assert_eq!(saved.scopes, std::slice::from_ref(&mcp));
+        let init = maki_dir.join("init.lua");
+        let check = mgr.check(&write, &init.to_string_lossy(), None);
+        assert_eq!(outcome(check), PROMPTS);
+    }
+
     #[test]
     fn boundary_inside_proceeds() {
         let tmp = std::env::temp_dir();
@@ -1594,6 +2047,7 @@ mod tests {
             PermissionAnswer::AllowAlwaysProject,
             PermissionAnswer::Deny,
             PermissionAnswer::DenyWithGuidance("hint".into()),
+            PermissionAnswer::Unattended,
         ] {
             assert_eq!(PermissionAnswer::decode(&a.encode()), Some(a));
         }
@@ -1703,11 +2157,14 @@ mod tests {
     #[test]
     fn apply_decision_multi_scope_generalizes_all() {
         let mgr = default_mgr();
-        mgr.apply_decision(
-            &ToolKey::native("bash"),
-            &["cargo test".into(), "git status".into()],
-            &PermissionAnswer::AllowSession,
-        );
+        let saved = mgr
+            .apply_decision(
+                &ToolKey::native("bash"),
+                &["cargo test".into(), "git status".into()],
+                &PermissionAnswer::AllowAlwaysGlobal,
+            )
+            .expect("an always answer is saved");
+        assert_eq!(saved.scopes, ["cargo *", "git *"]);
         assert!(matches!(
             mgr.check(&ToolKey::native("bash"), "cargo build", None),
             PermissionCheck::Allowed
@@ -1716,6 +2173,69 @@ mod tests {
             mgr.check(&ToolKey::native("bash"), "git push", None),
             PermissionCheck::Allowed
         ));
+    }
+
+    async fn ask_bash(
+        mgr: &PermissionManager,
+        scope: &str,
+        request_id: &str,
+        event_tx: &EventSender,
+        answers: &AsyncMutex<UnboundedReceiver<String>>,
+    ) -> Result<Option<Arc<str>>, PermissionError> {
+        mgr.enforce(
+            &ToolKey::native(BASH_TOOL),
+            &PermissionScopes::single(scope.to_owned()),
+            None,
+            event_tx,
+            Some(answers),
+            request_id,
+            &CancelToken::none(),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// An auto-approving client answers the next ask while the first answer's
+    /// write can still be running, so the two writes overlap and both rules
+    /// must still land.
+    #[tokio::test]
+    async fn always_answers_given_back_to_back_all_land_in_the_file() {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        let [(cargo_id, cargo_scope, _), (git_id, git_scope, _)] = BACK_TO_BACK_ASKS;
+        let approve = async {
+            for _ in BACK_TO_BACK_ASKS {
+                let Some(Envelope {
+                    event: AgentEvent::PermissionRequest { id, .. },
+                    ..
+                }) = events.recv().await
+                else {
+                    panic!("expected a permission request");
+                };
+                answer_tx
+                    .send(TaggedAnswer::new(id, PermissionAnswer::AllowAlwaysProject).encode())
+                    .unwrap();
+            }
+        };
+
+        let (cargo, git, ()) = tokio::join!(
+            ask_bash(&mgr, cargo_scope, cargo_id, &event_tx, &answers),
+            ask_bash(&mgr, git_scope, git_id, &event_tx, &answers),
+            approve,
+        );
+
+        cargo.unwrap();
+        git.unwrap();
+        let saved = std::fs::read_to_string(project.path().join(PROJECT_PERMISSIONS)).unwrap();
+        for (_, _, rule) in BACK_TO_BACK_ASKS {
+            assert!(saved.contains(rule), "{rule} is missing from {saved}");
+        }
     }
 
     #[test]
@@ -2216,7 +2736,7 @@ mod tests {
         let mgr = PermissionManager::new(
             PermissionsConfig::default(),
             PathBuf::from("/tmp"),
-            ProjectConfig::for_project(Path::new("/tmp")),
+            session_trusted(Path::new("/tmp")),
             Arc::clone(&store),
         );
         let fork = mgr.fork();
@@ -2236,7 +2756,7 @@ mod tests {
         let mgr = PermissionManager::new(
             make_config(vec![plugin_edit_rule("/x/**", Effect::Deny)]),
             PathBuf::from("/tmp"),
-            ProjectConfig::for_project(Path::new("/tmp")),
+            session_trusted(Path::new("/tmp")),
             store,
         );
         assert!(matches!(
@@ -2352,7 +2872,7 @@ mod tests {
         let mgr = PermissionManager::new(
             PermissionsConfig::default(),
             PathBuf::from("/tmp"),
-            ProjectConfig::for_project(Path::new("/tmp")),
+            session_trusted(Path::new("/tmp")),
             store,
         );
         let reason = denied_reason(&mgr, &ToolKey::native("edit"), "/x/f");
@@ -2386,23 +2906,111 @@ mod tests {
     #[test_case(None, DEFAULT_DENY_GUIDANCE; "plain")]
     #[test_case(Some("use rg instead"), "User guidance: use rg instead"; "with_guidance")]
     fn error_message_leads_with_tool_scope_and_reason(guidance: Option<&str>, tail: &str) {
-        let err = match guidance {
-            Some(g) => PermissionError::with_guidance(
-                "bash",
-                "head -3",
-                deny_rule_reason(ORIGIN_CONFIG, &deny_rule("head *")),
-                g.to_owned(),
-            ),
-            None => PermissionError::new(
-                "bash",
-                "head -3",
-                deny_rule_reason(ORIGIN_CONFIG, &deny_rule("head *")),
-            ),
-        };
+        let err = PermissionError::denied(
+            "bash",
+            "head -3",
+            deny_rule_reason(ORIGIN_CONFIG, &deny_rule("head *")),
+            guidance.map(str::to_owned),
+            None,
+        );
         let msg = err.to_string();
         assert!(msg.starts_with(PERMISSION_DENIED_PREFIX), "got: {msg}");
         assert!(msg.contains("`bash` (head -3):"), "got: {msg}");
         assert!(msg.contains("deny rule `head *` for `bash`"), "got: {msg}");
         assert!(msg.contains(tail), "got: {msg}");
+    }
+
+    const LAYER_PLUGIN: &str = "guard";
+    const LAYER_SCOPE: &str = "rm -rf build";
+    const LAYER_GUIDANCE: &str = "use trash instead";
+    const ESCALATION: &str = "look at this";
+
+    struct Layer(Option<LayerVerdict>);
+
+    impl PromptLayers for Layer {
+        fn answer<'a>(&'a self, _scopes: &'a [String]) -> BoxFuture<'a, Option<LayerAnswer>> {
+            let answer = self.0.clone().map(|verdict| LayerAnswer {
+                plugin: Arc::from(LAYER_PLUGIN),
+                verdict,
+            });
+            Box::pin(std::future::ready(answer))
+        }
+    }
+
+    /// No answer channel, like `maki -p`, so whatever the layer leaves to the
+    /// prompt gets denied.
+    async fn enforce_behind(
+        mgr: &PermissionManager,
+        layer: Layer,
+        ask: Option<&str>,
+    ) -> Result<Option<Arc<str>>, PermissionError> {
+        let (guard, _events) = crate::event_stream();
+        mgr.enforce(
+            &ToolKey::native(BASH_TOOL),
+            &crate::tools::PermissionScopes::single(LAYER_SCOPE.to_owned()),
+            None,
+            &guard.sender(0),
+            None,
+            TAGGED_REQUEST_ID,
+            &crate::CancelToken::none(),
+            None,
+            ask,
+            Some(&layer),
+        )
+        .await
+    }
+
+    /// The next call on the same scope still prompts, so an allow saved no
+    /// rule that could cover calls the layer never saw.
+    #[test_case(Some(LayerVerdict::Allow), true ; "allow")]
+    #[test_case(Some(LayerVerdict::Deny { guidance: None }), false ; "deny")]
+    #[test_case(None, false ; "no_answer_falls_to_the_prompt")]
+    #[tokio::test]
+    async fn a_layer_answers_in_place_of_the_prompt(verdict: Option<LayerVerdict>, allowed: bool) {
+        let mgr = default_mgr();
+        let result = enforce_behind(&mgr, Layer(verdict), None).await;
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        assert_eq!(
+            result.unwrap_or_default().is_some(),
+            allowed,
+            "an allow has to name the plugin, so the call can be marked"
+        );
+        assert_eq!(
+            outcome(mgr.check(&ToolKey::native(BASH_TOOL), LAYER_SCOPE, None)),
+            PROMPTS
+        );
+    }
+
+    /// Another plugin sent this call to a human on purpose, so no layer may
+    /// answer it, whichever way it would go.
+    #[test_case(LayerVerdict::Allow ; "allow")]
+    #[test_case(LayerVerdict::Deny { guidance: None } ; "deny")]
+    #[tokio::test]
+    async fn an_escalated_call_never_reaches_a_layer(verdict: LayerVerdict) {
+        let result = enforce_behind(&default_mgr(), Layer(Some(verdict)), Some(ESCALATION)).await;
+        let err = result
+            .expect_err("no channel, so the prompt cannot answer")
+            .to_string();
+        assert!(!err.contains(LAYER_PLUGIN), "a layer answered: {err}");
+    }
+
+    /// The guidance can echo the input the plugin judged, so the agent has to
+    /// know it came from the plugin rather than the user.
+    #[test_case(None, DEFAULT_DENY_GUIDANCE ; "bare")]
+    #[test_case(Some(LAYER_GUIDANCE.to_owned()), LAYER_GUIDANCE ; "with_guidance")]
+    #[tokio::test]
+    async fn a_layer_deny_is_labelled_by_plugin(guidance: Option<String>, expected: &str) {
+        let result = enforce_behind(
+            &default_mgr(),
+            Layer(Some(LayerVerdict::Deny { guidance })),
+            None,
+        )
+        .await;
+        let err = result.expect_err("a deny").to_string();
+        assert!(
+            err.contains(&format!("Plugin `{LAYER_PLUGIN}` denied it")),
+            "{err}"
+        );
+        assert!(err.contains(expected), "{err}");
     }
 }

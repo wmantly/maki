@@ -1,16 +1,37 @@
-//! Tests the task plugin's structured-output policy end-to-end: real plugin
+//! Tests the task plugin's delegation policy end-to-end: real plugin
 //! source, real `maki.json` / `maki.async`, with model I/O replaced by
 //! scriptable Lua stubs.
 
-use std::sync::Arc;
+mod common;
 
-use maki_agent::tools::ToolRegistry;
+use std::iter;
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use common::{
+    Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_done, poll_until,
+    request_move, wait_live_buf, wait_movable,
+};
 use maki_agent::tools::test_support::stub_ctx;
-use maki_agent::{AgentMode, ToolOutput};
-use maki_lua::PluginHost;
+use maki_agent::tools::{ToolContext, ToolRegistry};
+use maki_agent::{
+    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
+    ToolDoneEvent, ToolOutput,
+};
+use maki_lua::test_support::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK, runtime};
+use maki_lua::{MoveOutcome, PluginError, PluginHost};
+use maki_providers::provider::{BoxFuture, Provider};
+use maki_providers::{
+    AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
+    StopReason, StreamResponse, TokenUsage,
+};
+use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
+const TASK_RUNNER_SRC: &str = include_str!("../../plugins/task/runner.lua");
 
 // Mirrors of the plugin's error contracts and policy numbers.
 const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
@@ -26,6 +47,8 @@ const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
 
 const TASK_TOOL: &str = "task";
 const PROBE_TOOL: &str = "probe";
+const WAIT_TOOL: &str = "wait";
+const RELEASE_TOOL: &str = "release";
 const TASK_PROMPT: &str = "do the thing";
 const PLAIN_TEXT: &str = "plain text result";
 const RECOVERED_TEXT: &str = "summary after nudge";
@@ -35,8 +58,24 @@ const PROMPT_ERR_MSG: &str = "model exploded";
 const RAISE_MSG: &str = "stub prompt kaboom";
 const PARTIAL_TEXT: &str = "half a transcript";
 const CANCELLED_ERR: &str = "cancelled";
+const SESSION_OPEN_ERR: &str = "session admission failed";
+const ASSIGNED_TIER: &str = "weak";
+const DEFAULT_TIER: &str = "medium";
+const UNKNOWN_TIER: &str = "mediums";
+const INVALID_DEFAULT_TIER: &str =
+    r#"plugins.task.default_tier: invalid model tier "mediums" (expected: strong, medium, weak)"#;
+/// Mirrors the task plugin's `ASSIGNED_MODEL_CONTEXT` for the stub's model.
+const ASSIGNED_MODEL_CONTEXT: &str = "model `test/model`, assigned to the weak tier: ";
 /// Mirrors the task plugin's `max_concurrent` default.
 const TASK_DEFAULT_MAX_CONCURRENT: u64 = 8;
+
+const FIRST_CALL_ID: &str = "toolu_first";
+const SECOND_CALL_ID: &str = "toolu_second";
+const MOVED_RECEIPT: &str = "Subagent parked";
+const WAITING_FOR_SLOT: &str = "waiting for a free subagent slot";
+/// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
+const FOREGROUND_NOTE_HEAD: &str = "[Could not start in the background (";
+const FOREGROUND_NOTE_TAIL: &str = "Ran in the foreground.";
 
 const SCENARIO_PLAIN: &str = "plain";
 const SCENARIO_HAPPY: &str = "happy";
@@ -48,11 +87,38 @@ const SCENARIO_PARTIAL_ERROR: &str = "partial_error";
 const SCENARIO_RAISE: &str = "raise";
 const SCENARIO_NO_SUMMARY: &str = "no_summary";
 const SCENARIO_NO_SUMMARY_THEN_RECOVER: &str = "no_summary_then_recover";
+const SCENARIO_PARKED: &str = "parked";
+const SCENARIO_PARKED_SECOND: &str = "parked_second";
+const SCENARIO_SESSION_ERROR: &str = "session_error";
+const SCENARIO_OPEN_PARKED: &str = "open_parked";
 
 /// Stubs keyed by `opts.name` (the task's `description`). `maki.json` and
 /// `maki.async` stay real so schema validation and semaphore behavior are tested.
 const STUB_PRELUDE: &str = r#"
-recorder = { prompts = {}, closed = 0, sessions = 0, acquired = 0, released = 0 }
+recorder = {
+  prompts = {}, closed = 0, sessions = 0, acquired = 0, released = 0,
+  notices = {}, acquire_attempts = 0,
+}
+local sessions = {}
+local parked = {}
+local waiters = {}
+
+-- Every `wait` call rechecks its condition after any recorded step.
+local function changed()
+  local woken = waiters
+  waiters = {}
+  for _, done in ipairs(woken) do
+    done()
+  end
+end
+
+-- Parks the caller until the `release` tool resumes it by name.
+local function park(name)
+  return maki.async.await(1, function(done)
+    parked[name] = done
+    changed()
+  end)
+end
 
 -- Spy wrapper: the real semaphore does the work, counters track that every
 -- permit is explicitly released (gc would silently hide a leak).
@@ -60,23 +126,35 @@ local real_semaphore = maki.async.semaphore
 maki.async.semaphore = function(n)
   recorder.sem_size = n
   local sem = real_semaphore(n)
+  local function spied(permit)
+    recorder.acquired = recorder.acquired + 1
+    return {
+      release = function(p)
+        recorder.released = recorder.released + 1
+        return permit:release()
+      end,
+    }
+  end
   return {
+    try_acquire = function(self)
+      local permit = sem:try_acquire()
+      if permit then
+        recorder.acquire_attempts = recorder.acquire_attempts + 1
+        changed()
+        return spied(permit)
+      end
+    end,
     acquire = function(self)
-      local permit = sem:acquire()
-      recorder.acquired = recorder.acquired + 1
-      return {
-        release = function(p)
-          recorder.released = recorder.released + 1
-          return permit:release()
-        end,
-      }
+      recorder.acquire_attempts = recorder.acquire_attempts + 1
+      changed()
+      return spied(sem:acquire())
     end,
   }
 end
 
 maki.agent.resolve_model = function(ctx, opts)
   recorder.resolve_opts = opts
-  return { spec = "test/model" }
+  return { spec = "test/model", assigned_tier = opts.tier }
 end
 
 maki.agent.system_prompt = function(ctx, opts)
@@ -92,6 +170,7 @@ local behaviors = {}
 behaviors.plain = function(sess, msg)
   return { text = "@PLAIN_TEXT@" }
 end
+behaviors.open_parked = behaviors.plain
 
 behaviors.happy = function(sess, msg)
   local h = sess.opts.local_tools.structured_output.handler
@@ -139,20 +218,98 @@ behaviors.raise = function(sess, msg)
   error("@RAISE_MSG@")
 end
 
+behaviors.parked = function(sess, msg)
+  return park(sess.opts.name)
+end
+behaviors.parked_second = behaviors.parked
+
 maki.agent.session = function(ctx, opts)
+  if opts == nil then
+    opts = ctx
+    recorder.scope = opts.scope
+    recorder.owner = opts.session
+  end
   recorder.sessions = recorder.sessions + 1
+  if opts.name == "@SESSION_ERROR_SCENARIO@" then
+    return nil, "@SESSION_OPEN_ERR@"
+  end
   recorder.has_local_tools = opts.local_tools ~= nil
   recorder.thinking = opts.thinking
   local sess = { opts = opts }
+  sessions[opts.name] = sess
+  function sess:id() return opts.name end
   function sess:prompt(msg)
     recorder.prompts[#recorder.prompts + 1] = msg
     return behaviors[opts.name](self, msg)
   end
   function sess:close()
+    if self.closed then return end
+    self.closed = true
     recorder.closed = recorder.closed + 1
+  end
+  if opts.name == "@OPEN_PARKED_SCENARIO@" then
+    park(opts.name)
   end
   return sess
 end
+
+maki.agent.list = function(opts)
+  local out = {}
+  for name, session in pairs(sessions) do
+    if session.opts.session == opts.session and not session.closed then
+      out[#out + 1] = { id = name }
+    end
+  end
+  return out
+end
+
+maki.session.notify = function(text, opts)
+  recorder.notices[#recorder.notices + 1] = {
+    text = text, session = opts.session, wake = opts.wake,
+  }
+  changed()
+  return true
+end
+
+maki.api.register_tool({
+  name = "wait",
+  description = "wait until a step is parked and enough acquires and notices happened",
+  schema = {
+    type = "object",
+    properties = {
+      parked = { type = "string" },
+      acquires = { type = "integer" },
+      notices = { type = "integer" },
+    },
+  },
+  audiences = { "main" },
+  handler = function(input)
+    local function ready()
+      return (not input.parked or parked[input.parked] ~= nil)
+        and recorder.acquire_attempts >= (input.acquires or 0)
+        and #recorder.notices >= (input.notices or 0)
+    end
+    while not ready() do
+      maki.async.await(1, function(done)
+        waiters[#waiters + 1] = done
+      end)
+    end
+    return "ready"
+  end,
+})
+
+maki.api.register_tool({
+  name = "release",
+  description = "resume a parked prompt or session open",
+  schema = { type = "object", properties = { name = { type = "string" } } },
+  audiences = { "main" },
+  handler = function(input)
+    local done = assert(parked[input.name], "nothing parked")
+    parked[input.name] = nil
+    done({ text = "@PLAIN_TEXT@" })
+    return "released"
+  end,
+})
 
 maki.api.register_tool({
   name = "probe",
@@ -173,6 +330,10 @@ maki.api.register_tool({
       acquired = recorder.acquired,
       released = recorder.released,
       sem_size = recorder.sem_size,
+      notices = recorder.notices,
+      notice_count = #recorder.notices,
+      scope = recorder.scope,
+      owner = recorder.owner,
     }
     if recorder.resolve_opts then
       snap.resolve_opts = recorder.resolve_opts
@@ -189,9 +350,21 @@ fn load_task_host() -> (Arc<ToolRegistry>, PluginHost) {
     load_task_host_with_opts(serde_json::Map::new())
 }
 
+fn load_background_host() -> (Arc<ToolRegistry>, PluginHost) {
+    let mut opts = serde_json::Map::new();
+    opts.insert("allow_background".into(), json!(true));
+    load_task_host_with_opts(opts)
+}
+
 fn load_task_host_with_opts(
     opts: serde_json::Map<String, serde_json::Value>,
 ) -> (Arc<ToolRegistry>, PluginHost) {
+    try_load_task_host_with_opts(opts).unwrap()
+}
+
+fn try_load_task_host_with_opts(
+    opts: serde_json::Map<String, serde_json::Value>,
+) -> Result<(Arc<ToolRegistry>, PluginHost), PluginError> {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
@@ -200,28 +373,69 @@ fn load_task_host_with_opts(
         .replace("@PROMPT_ERR@", PROMPT_ERR_MSG)
         .replace("@RAISE_MSG@", RAISE_MSG)
         .replace("@PARTIAL_TEXT@", PARTIAL_TEXT)
-        .replace("@CANCELLED_ERR@", CANCELLED_ERR);
-    host.load_source_with_opts(
-        "task_policy",
-        &format!("{prelude}\n{TASK_PLUGIN_SRC}"),
-        opts,
-    )
-    .unwrap();
-    (reg, host)
+        .replace("@CANCELLED_ERR@", CANCELLED_ERR)
+        .replace("@SESSION_ERROR_SCENARIO@", SCENARIO_SESSION_ERROR)
+        .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
+        .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR);
+    let source = format!(
+        r#"{prelude}
+local builtin_require = require
+local runner
+local function require(name)
+  if name == "runner" then
+    if runner == nil then
+      runner = (function()
+{TASK_RUNNER_SRC}
+      end)()
+    end
+    return runner
+  end
+  return builtin_require(name)
+end
+{TASK_PLUGIN_SRC}
+"#
+    );
+    host.load_source_with_opts("task_policy", &source, opts)?;
+    Ok((reg, host))
 }
 
 fn exec_tool(reg: &ToolRegistry, name: &str, input: Value) -> Result<String, String> {
+    exec_tool_with_ctx(reg, name, input, &stub_ctx(&AgentMode::Build))
+}
+
+fn exec_tool_with_ctx(
+    reg: &ToolRegistry,
+    name: &str,
+    input: Value,
+    ctx: &ToolContext,
+) -> Result<String, String> {
     let entry = reg
         .get(name)
         .unwrap_or_else(|| panic!("tool {name} not registered"));
     let inv = entry.tool.parse(&input).expect("parse failed");
-    let ctx = stub_ctx(&AgentMode::Build);
-    smol::block_on(async { inv.execute(&ctx).await })
+    runtime()
+        .block_on(inv.execute(ctx))
         .output
         .map(|out| match out {
             ToolOutput::Plain(s) | ToolOutput::Markdown(s) => s.text,
             other => panic!("unexpected output: {other:?}"),
         })
+}
+
+fn background_input(scenario: &str, output_schema: Option<Value>) -> Value {
+    let mut input = task_input(scenario, output_schema);
+    input["background"] = json!(true);
+    input
+}
+
+/// Blocks until every condition holds: `parked` (a scenario name),
+/// `acquires` and `notices` (minimum counts).
+fn wait(reg: &ToolRegistry, conditions: Value) {
+    exec_tool(reg, WAIT_TOOL, conditions).expect("wait failed");
+}
+
+fn release(reg: &ToolRegistry, scenario: &str) {
+    exec_tool(reg, RELEASE_TOOL, json!({ "name": scenario })).expect("release failed");
 }
 
 fn probe(reg: &ToolRegistry) -> Value {
@@ -280,6 +494,40 @@ fn model_spec_forwards_full_spec_to_resolve_model() {
     );
 }
 
+#[test_case::test_case(None, DEFAULT_TIER ; "fills_in_for_an_omitted_tier")]
+#[test_case::test_case(Some(ASSIGNED_TIER), ASSIGNED_TIER ; "yields_to_the_tier_the_task_names")]
+fn default_tier_option(model_tier: Option<&str>, expected: &str) {
+    let mut opts = serde_json::Map::new();
+    opts.insert("default_tier".into(), json!(DEFAULT_TIER));
+    let (reg, _host) = load_task_host_with_opts(opts);
+    let entry = reg.get(TASK_TOOL).expect("task tool missing");
+    let description = entry.tool.schema()["properties"]["model_tier"]["description"].clone();
+    assert!(
+        description
+            .as_str()
+            .is_some_and(|d| d.contains(&format!("omit to use the \"{DEFAULT_TIER}\" tier"))),
+        "got: {description}"
+    );
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    if let Some(tier) = model_tier {
+        input["model_tier"] = json!(tier);
+    }
+
+    exec_tool(&reg, TASK_TOOL, input).expect("task failed");
+    assert_eq!(probe(&reg)["resolve_opts"]["tier"], json!(expected));
+}
+
+#[test]
+fn unknown_default_tier_fails_the_plugin_load() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("default_tier".into(), json!(UNKNOWN_TIER));
+    let err = try_load_task_host_with_opts(opts)
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(INVALID_DEFAULT_TIER), "got: {err}");
+}
+
 #[test]
 fn model_spec_ignored_when_allow_model_off() {
     let (reg, _host) = load_task_host();
@@ -325,8 +573,6 @@ fn multi_error_schema() -> Value {
 #[test_case::test_case(json!({"subagent_type": "bogus"}), UNKNOWN_SUBAGENT_ERR ; "unknown_subagent_type")]
 #[test_case::test_case(json!({"output_schema": {"type": "object", "properties": {"x": {"type": 42}}}}), SCHEMA_COMPILE_ERROR ; "invalid_output_schema")]
 #[test_case::test_case(json!({"output_schema": {"type": "array"}}), SCHEMA_ROOT_ERROR ; "non_object_output_schema")]
-#[test_case::test_case(json!({"output_schema": "not an object"}), SCHEMA_ROOT_ERROR ; "non_table_output_schema")]
-#[test_case::test_case(json!({"output_schema": {"description": "missing type"}}), SCHEMA_ROOT_ERROR ; "output_schema_missing_type")]
 fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
     let (reg, _host) = load_task_host();
     let mut input = task_input(SCENARIO_PLAIN, None);
@@ -340,15 +586,18 @@ fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
     assert_eq!(snap["prompt_count"], json!(0));
 }
 
-#[test]
-fn structured_happy_path_returns_validated_json() {
+fn typeless_answer_schema() -> Value {
+    let mut schema = answer_schema();
+    schema.as_object_mut().unwrap().remove("type");
+    schema
+}
+
+#[test_case::test_case(answer_schema() ; "typed_root")]
+#[test_case::test_case(typeless_answer_schema() ; "missing_root_type_defaults_to_object")]
+fn structured_happy_path_returns_validated_json(schema: Value) {
     let (reg, _host) = load_task_host();
-    let out = exec_tool(
-        &reg,
-        TASK_TOOL,
-        task_input(SCENARIO_HAPPY, Some(answer_schema())),
-    )
-    .expect("structured task failed");
+    let out = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_HAPPY, Some(schema)))
+        .expect("structured task failed");
     let parsed: Value = serde_json::from_str(&out).expect("result is not json");
     assert_eq!(parsed, json!({ "answer": "42" }));
 
@@ -443,6 +692,18 @@ fn prompt_error_maps_to_sub_agent_error() {
     assert_eq!(snap["closed"], json!(1));
 }
 
+/// The stub reports every requested tier as assigned, so both the session
+/// open and the prompt failure must name the assignment that picked the model.
+#[test_case::test_case(SCENARIO_SESSION_ERROR, format!("{ASSIGNED_MODEL_CONTEXT}{SESSION_OPEN_ERR}") ; "session_open")]
+#[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{ASSIGNED_MODEL_CONTEXT}{PROMPT_ERR_MSG}") ; "prompt")]
+fn assigned_tier_failure_names_the_assignment(scenario: &str, expected: String) {
+    let (reg, _host) = load_task_host();
+    let mut input = task_input(scenario, None);
+    input["model_tier"] = json!(ASSIGNED_TIER);
+    let err = exec_tool(&reg, TASK_TOOL, input).unwrap_err();
+    assert_eq!(err, expected);
+}
+
 /// Esc during a sub-agent run: the prompt hands back both an error and
 /// whatever the sub-agent managed to say, and half a transcript is worth
 /// more to the model than a bare "cancelled".
@@ -517,4 +778,406 @@ fn raising_prompt_does_not_leak_semaphore_permit() {
     // Pool is full again (released == acquired), so this cannot block.
     let out = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PLAIN, None)).unwrap();
     assert_eq!(out, PLAIN_TEXT);
+}
+
+/// The session opens before the wait for a slot, so a refused open takes no
+/// slot and leaves nothing to close.
+#[test]
+fn a_session_that_fails_to_open_takes_no_slot() {
+    let (reg, _host) = load_task_host();
+    let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_SESSION_ERROR, None)).unwrap_err();
+    assert!(err.contains(SESSION_OPEN_ERR), "got: {err}");
+
+    let snap = probe(&reg);
+    assert_eq!(snap["acquired"], json!(0));
+    assert_eq!(snap["closed"], json!(0));
+}
+
+#[test]
+fn background_input_is_on_by_default_and_can_be_turned_off() {
+    let advertised = |reg: &ToolRegistry| {
+        reg.get(TASK_TOOL).unwrap().tool.schema()["properties"]["background"].is_object()
+    };
+    let mut off = serde_json::Map::new();
+    off.insert("allow_background".into(), json!(false));
+    assert!(advertised(&load_task_host().0));
+    assert!(!advertised(&load_task_host_with_opts(off).0));
+}
+
+#[test]
+fn background_without_a_chat_session_runs_blocking() {
+    let (reg, _host) = load_background_host();
+    let out = exec_tool(&reg, TASK_TOOL, background_input(SCENARIO_PLAIN, None)).unwrap();
+    assert!(out.starts_with(FOREGROUND_NOTE_HEAD), "{out}");
+    assert!(out.contains(FOREGROUND_NOTE_TAIL), "{out}");
+    assert!(out.ends_with(PLAIN_TEXT), "{out}");
+    let snap = probe(&reg);
+    assert_eq!(snap["scope"], Value::Null);
+    assert_eq!(snap["released"], json!(1));
+    assert_eq!(snap["notice_count"], json!(0));
+}
+
+/// A blocking `task` call as dispatch makes it: one scope under the run
+/// token and its own event channel, executing on its own thread.
+struct ModelCall {
+    events: UnboundedReceiver<Envelope>,
+    result: Receiver<ToolDoneEvent>,
+}
+
+impl ModelCall {
+    fn start(
+        reg: &Arc<ToolRegistry>,
+        chat: &Chat,
+        run: &CancelToken,
+        id: &str,
+        input: Value,
+    ) -> Self {
+        Self::start_shaped(reg, chat, run, id, input, |_| {})
+    }
+
+    /// The same call on a ctx the test shaped: its own provider, its own scopes.
+    fn start_shaped(
+        reg: &Arc<ToolRegistry>,
+        chat: &Chat,
+        run: &CancelToken,
+        id: &str,
+        input: Value,
+        shape: impl FnOnce(&mut ToolContext),
+    ) -> Self {
+        let (mut ctx, events) = call_ctx(reg, chat.id, run, id);
+        shape(&mut ctx);
+        let reg = Arc::clone(reg);
+        let (result_tx, result) = sync_channel(1);
+        thread::spawn(move || {
+            let _ = result_tx.send(exec(&reg, TASK_TOOL, input, &ctx));
+        });
+        Self { events, result }
+    }
+
+    fn finish(&self) -> ToolDoneEvent {
+        self.result
+            .recv_timeout(WAIT)
+            .expect("task call never replied")
+    }
+}
+
+fn buf_text(buf: &SharedBuf) -> String {
+    BufferSnapshot::from_arc(buf.read()).text()
+}
+
+fn reply_text(done: ToolDoneEvent) -> String {
+    let text = done.output.as_text();
+    assert!(!done.is_error, "task call failed: {text}");
+    text
+}
+
+#[test]
+fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("max_concurrent".into(), json!(1));
+    let (reg, mut host) = load_task_host_with_opts(opts);
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_run_trigger, run) = CancelToken::new();
+
+    let mut first = ModelCall::start(
+        &reg,
+        &chat,
+        &run,
+        FIRST_CALL_ID,
+        task_input(SCENARIO_PARKED, None),
+    );
+    let mut showed_waiting_row = false;
+    next_event(&mut first.events, |event| {
+        showed_waiting_row |= matches!(event, AgentEvent::LiveToolBuf { .. });
+        matches!(&event, AgentEvent::ToolMovable { movable: true, .. }).then_some(())
+    });
+    assert!(!showed_waiting_row, "a free slot needs no waiting row");
+    assert_eq!(
+        request_move(&host.event_handle(), FIRST_CALL_ID),
+        MoveOutcome::Moved
+    );
+    let receipt = first.finish();
+    assert!(receipt.backgrounded);
+    let receipt = reply_text(receipt);
+    assert!(receipt.starts_with(MOVED_RECEIPT), "{receipt}");
+
+    let mut second = ModelCall::start(
+        &reg,
+        &chat,
+        &run,
+        SECOND_CALL_ID,
+        task_input(SCENARIO_PARKED_SECOND, None),
+    );
+    let waiting = wait_live_buf(&mut second.events, SECOND_CALL_ID);
+    assert_eq!(buf_text(&waiting), WAITING_FOR_SLOT);
+    wait(&reg, json!({ "acquires": 2 }));
+    assert_eq!(
+        request_move(&host.event_handle(), SECOND_CALL_ID),
+        MoveOutcome::NoHook
+    );
+    assert!(second.result.try_recv().is_err());
+    assert_eq!(probe(&reg)["acquired"], json!(1));
+
+    wait(&reg, json!({ "parked": SCENARIO_PARKED }));
+    release(&reg, SCENARIO_PARKED);
+    assert_eq!(
+        done_text(&next_task_done(&mut ui)),
+        (PLAIN_TEXT.to_owned(), false)
+    );
+    assert_eq!(probe(&reg)["released"], json!(1));
+
+    wait(&reg, json!({ "parked": SCENARIO_PARKED_SECOND }));
+    assert_eq!(buf_text(&waiting), "");
+    wait_movable(&mut second.events, SECOND_CALL_ID);
+    release(&reg, SCENARIO_PARKED_SECOND);
+    let result = second.finish();
+    assert!(!result.backgrounded);
+    assert_eq!(reply_text(result), PLAIN_TEXT);
+    let final_body = next_event(&mut second.events, |event| match event {
+        AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
+        _ => None,
+    });
+    assert!(final_body.contains(PLAIN_TEXT), "{final_body}");
+}
+
+/// The card only paints on a real prompt, so these tests run the real session
+/// API and stub only the model. A subagent dispatches through the process-wide
+/// registry, so its tool has to live there.
+const LIVE_TASK_PLUGIN: &str = "task_policy_live";
+const PEEK_PLUGIN: &str = "task_policy_peek";
+const PEEK_TOOL: &str = "peek";
+const PEEK_PREFIX: &str = "looked at ";
+const PEEK_TARGET: &str = "the frame";
+const DRAWN_HEAD: &str = "looked at the frame";
+const DRAWN_SPAN_STYLE: &str = "dim";
+const DRAWN_STYLE: &str = "string";
+const LIVE_CALL_ID: &str = "toolu_live";
+const SUB_CALL_ID: &str = "toolu_sub_call";
+const LIVE_NAME: &str = "check the fixture";
+const LIVE_ANSWER: &str = "nothing to report";
+const FAULT_MSG: &str = "the model refused to answer";
+const FAULT_TOOL: &str = "the scripted model";
+
+/// A subagent tool that draws its own header, so a card showing it cannot be
+/// showing a name the host made up.
+const PEEK_SRC: &str = r#"
+maki.api.register_tool({
+  name = "peek",
+  description = "look at one thing",
+  schema = { type = "object", properties = { target = { type = "string" } } },
+  audiences = { "research_sub" },
+  header = function(input)
+    local buf = maki.ui.buf()
+    buf:line({ { "@PEEK_PREFIX@", "@DRAWN_SPAN_STYLE@" }, { input.target, "@DRAWN_STYLE@" } })
+    return buf
+  end,
+  handler = function()
+    return "peeked"
+  end,
+})
+"#;
+
+fn peek_src() -> String {
+    PEEK_SRC
+        .replace("@PEEK_PREFIX@", PEEK_PREFIX)
+        .replace("@DRAWN_SPAN_STYLE@", DRAWN_SPAN_STYLE)
+        .replace("@DRAWN_STYLE@", DRAWN_STYLE)
+}
+
+/// The task plugin as the host runs it, with only the model assignment
+/// stubbed.
+fn live_task_source() -> String {
+    format!(
+        r#"
+local builtin_require = require
+local runner
+local function require(name)
+  if name == "runner" then
+    if runner == nil then
+      runner = (function()
+{TASK_RUNNER_SRC}
+      end)()
+    end
+    return runner
+  end
+  return builtin_require(name)
+end
+maki.agent.resolve_model = function() return {{}} end
+{TASK_PLUGIN_SRC}
+"#
+    )
+}
+
+fn load_live_host() -> (Arc<ToolRegistry>, PluginHost) {
+    let reg = Arc::clone(ToolRegistry::global_arc());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(LIVE_TASK_PLUGIN, &live_task_source())
+        .unwrap();
+    host.load_source(PEEK_PLUGIN, &peek_src()).unwrap();
+    (reg, host)
+}
+
+fn start_live_task(
+    reg: &Arc<ToolRegistry>,
+    chat: &Chat,
+    run: &CancelToken,
+    provider: Arc<dyn Provider>,
+) -> ModelCall {
+    ModelCall::start_shaped(
+        reg,
+        chat,
+        run,
+        LIVE_CALL_ID,
+        task_input(LIVE_NAME, None),
+        |ctx| ctx.provider = provider,
+    )
+}
+
+/// Each line of a card, as its text and the style of each span.
+fn card_lines(buf: &SharedBuf) -> Vec<(String, Vec<String>)> {
+    buf.read()
+        .iter()
+        .map(|line| {
+            let text = line.spans.iter().map(|span| span.text.as_str()).collect();
+            let styles = line
+                .spans
+                .iter()
+                .map(|span| match &span.style {
+                    SpanStyle::Named(name) => name.clone(),
+                    _ => String::new(),
+                })
+                .collect();
+            (text, styles)
+        })
+        .collect()
+}
+
+fn peek_call() -> ContentBlock {
+    ContentBlock::tool_use(SUB_CALL_ID, PEEK_TOOL, json!({ "target": PEEK_TARGET }))
+}
+
+#[test]
+fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
+    let (reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_run, run) = CancelToken::new();
+    let parked = Parked::with_first_turn(LIVE_ANSWER, Some(peek_call()));
+    let mut call = start_live_task(&reg, &chat, &run, Arc::clone(&parked.provider));
+
+    let card = wait_live_buf(&mut call.events, LIVE_CALL_ID);
+    parked.wait_started();
+    parked.release.send(()).unwrap();
+
+    let call_line = format!("{TOOL_MARK}{DRAWN_HEAD}");
+    let frame = poll_until("the subagent's call never reached the card", || {
+        let lines = card_lines(&card);
+        lines
+            .iter()
+            .any(|(text, _)| text.starts_with(&call_line))
+            .then_some(lines)
+    });
+    let (status, _) = &frame[0];
+    assert!(
+        status.starts_with(RUNNING) && status.contains(ONE_TOOL),
+        "{status}"
+    );
+    let (_, styles) = &frame[1];
+    assert_eq!(&styles[1..3], [DRAWN_SPAN_STYLE, DRAWN_STYLE]);
+
+    parked.wait_started();
+    parked.release.send(()).unwrap();
+    assert_eq!(reply_text(call.finish()), LIVE_ANSWER);
+    assert!(card.is_empty(), "the reply takes the row back");
+}
+
+/// One turn of the scripted subagent model.
+enum Turn {
+    Call(ContentBlock),
+    Answer(&'static str),
+    Fault(&'static str),
+}
+
+struct Scripted(Mutex<Vec<Turn>>);
+
+impl Provider for Scripted {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a UnboundedSender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        let turn = self.0.lock().unwrap().remove(0);
+        Box::pin(async move {
+            let (content, stop) = match turn {
+                Turn::Call(call) => (vec![call], StopReason::ToolUse),
+                Turn::Answer(text) => (
+                    vec![ContentBlock::Text { text: text.into() }],
+                    StopReason::EndTurn,
+                ),
+                Turn::Fault(why) => {
+                    return Err(AgentError::Tool {
+                        tool: FAULT_TOOL.into(),
+                        message: why.into(),
+                    });
+                }
+            };
+            Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content,
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(stop),
+                input_transformations: Vec::new(),
+            })
+        })
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// The host writes a failed call's error under its row, so a failed task must
+/// hand over no body, or the row would show the error twice.
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], None, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], Some(FAILED), None ; "a_fault_keeps_the_card")]
+#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], None, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
+fn a_finished_task_shows_its_verdict_once(
+    turns: Vec<Turn>,
+    status: Option<&str>,
+    body: Option<&str>,
+) {
+    let (reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_run, run) = CancelToken::new();
+    let mut call = start_live_task(&reg, &chat, &run, Arc::new(Scripted(Mutex::new(turns))));
+
+    let card = wait_live_buf(&mut call.events, LIVE_CALL_ID);
+    let (reply, failed) = done_text(&call.finish());
+    assert_eq!(failed, body.is_none(), "{reply}");
+    assert!(reply.contains(body.unwrap_or(FAULT_MSG)), "{reply}");
+
+    let bodies: Vec<String> = iter::from_fn(|| call.events.try_recv().ok())
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::ToolSnapshot { id, snapshot, .. } if id == LIVE_CALL_ID => {
+                Some(snapshot.text())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies.len(), usize::from(body.is_some()), "{bodies:?}");
+    if let Some(answer) = body {
+        assert!(bodies[0].contains(answer), "{bodies:?}");
+    }
+
+    let shown = card_lines(&card);
+    let shown_status = shown.first().and_then(|(line, _)| line.split(' ').next());
+    assert_eq!(shown_status, status, "{shown:?}");
 }

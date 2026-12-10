@@ -39,16 +39,8 @@
         );
 
       mkCraneLib =
-        pkgs:
-        let
-          rustToolchain = pkgs.rust-bin.stable."1.99.0".default.override {
-            extensions = [
-              "rust-src"
-              "rust-analyzer"
-            ];
-          };
-        in
-        (crane.mkLib pkgs).overrideToolchain rustToolchain;
+        pkgs: pickToolchain:
+        (crane.mkLib pkgs).overrideToolchain (pickToolchain pkgs.rust-bin.stable."1.99.0");
 
       mkWorkspaceSrc =
         craneLib:
@@ -67,6 +59,43 @@
             || (lib.hasSuffix "/install.ps1" path);
           src = lib.cleanSource ./.;
         };
+
+      # The minimal toolchain skips rust-docs, clippy and rustfmt, which no build
+      # needs. Dependencies are built without the `cargo check` and `cargo test
+      # --no-run` passes crane runs by default: no build here runs tests.
+      mkMaki =
+        pkgs: profile:
+        let
+          craneLib = mkCraneLib pkgs (toolchains: toolchains.minimal);
+          src = mkWorkspaceSrc craneLib;
+          commonArgs = {
+            pname = packageName;
+            inherit src version;
+            CARGO_PROFILE = profile;
+            doCheck = false;
+            nativeBuildInputs = with pkgs; [
+              pkg-config
+              python3
+            ];
+            buildInputs = with pkgs; [
+              stdenv.cc.cc.lib
+            ];
+            cargoVendorDir = craneLib.vendorCargoDeps {
+              inherit src;
+              outputHashes = gitDepHashes;
+            };
+          };
+        in
+        craneLib.buildPackage (
+          commonArgs
+          // {
+            cargoArtifacts = craneLib.buildDepsOnly (
+              commonArgs // { buildPhaseCargoCommand = "cargoWithProfile build --locked"; }
+            );
+            cargoExtraArgs = "--package ${packageName} --package maki-anchor";
+            MAKI_DISABLE_UPDATE = "1";
+          }
+        );
 
       cargoLockParsed = builtins.fromTOML (builtins.readFile ./Cargo.lock);
 
@@ -91,8 +120,6 @@
       #   mismatch that prints the real hash. This is both the recovery
       #   path for updates and a hard stop if pinned content ever changes.
       gitDepHashes = {
-        "git+https://github.com/pydantic/monty.git?tag=v0.0.23#302e0f27ec8516689ba90793cd0381149e5f4076" =
-          "sha256-NUhHd3x0hA+qpQ7wQ30kiynn4M+5XWQrX/fG2zgnlwg=";
         "git+https://github.com/crossterm-rs/crossterm?rev=94ed7154e35d24a2f643c61760e1eb05b8ca9e63#94ed7154e35d24a2f643c61760e1eb05b8ca9e63" =
           "sha256-r2Xsxw8+eqESsJKaax5pb/rIWshkoqi5E81Dkh8snZ8=";
         "git+https://github.com/tontinton/syntect?rev=01df275f6f25da670e5ba5b7128cb89d03795119#01df275f6f25da670e5ba5b7128cb89d03795119" =
@@ -116,72 +143,13 @@
         '';
     in
     {
-      packages = forEachSystem (
-        system: pkgs:
-        let
-          craneLib = mkCraneLib pkgs;
-          workspaceSrc = mkWorkspaceSrc craneLib;
-
-          # TODO: Upstream monty includes a relative README path that doesn't
-          # survive nix vendoring. Remove this once `monty` stops including
-          # the relative path
-          vendorDeps = craneLib.vendorCargoDeps {
-            src = workspaceSrc;
-            outputHashes = gitDepHashes;
-          };
-          cargoVendorDir = pkgs.runCommandLocal "vendor-cargo-deps" { } ''
-            cp -rL ${vendorDeps} $out
-            chmod -R +w $out
-            # config.toml has absolute paths to the original vendor dir;
-            # rewrite them to point to our patched copy
-            substituteInPlace "$out/config.toml" \
-              --replace-fail "${vendorDeps}" "$out"
-            find "$out" -name "*.rs" -print0 | while IFS= read -r -d "" f; do
-              if grep -qF '#![doc = include_str!("../../../README.md")]' "$f"; then
-                substituteInPlace "$f" \
-                  --replace-fail '#![doc = include_str!("../../../README.md")]' \
-                            '#![doc = "Monty Python bridge."]'
-              fi
-            done
-          '';
-
-          commonArgs = {
-            nativeBuildInputs = with pkgs; [
-              pkg-config
-              python3
-            ];
-            buildInputs = with pkgs; [
-              stdenv.cc.cc.lib
-            ];
-            inherit cargoVendorDir;
-          };
-
-          cargoArtifacts = craneLib.buildDepsOnly (
-            commonArgs
-            // {
-              pname = "${packageName}-deps";
-              inherit version;
-              src = workspaceSrc;
-            }
-          );
-        in
-        {
-          default = craneLib.buildPackage (
-            commonArgs
-            // {
-              pname = packageName;
-              inherit version;
-              src = workspaceSrc;
-              cargoArtifacts = cargoArtifacts;
-              cargoExtraArgs = "--package ${packageName} --package maki-anchor";
-              doCheck = false;
-            }
-          );
-        }
-      );
+      packages = forEachSystem (_: pkgs: { default = mkMaki pkgs "release"; });
 
       checks = forEachSystem (
-        system: pkgs: {
+        _: pkgs: {
+          # Catches what only breaks under Nix (source filter, vendoring, native
+          # inputs) in a fraction of the time of the fat LTO release build.
+          build = mkMaki pkgs "dev";
           git-dep-hashes =
             if missingGitDepHashes == [ ] && staleGitDepHashes == [ ] then
               pkgs.runCommandLocal "git-dep-hashes" { } "touch $out"
@@ -205,7 +173,15 @@
       devShells = forEachSystem (
         _: pkgs:
         let
-          craneLib = mkCraneLib pkgs;
+          craneLib = mkCraneLib pkgs (
+            toolchains:
+            toolchains.default.override {
+              extensions = [
+                "rust-src"
+                "rust-analyzer"
+              ];
+            }
+          );
           certs = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         in
         {

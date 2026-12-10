@@ -2,25 +2,29 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use flume::Sender;
-use isahc::http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
-use isahc::http::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, TRANSFER_ENCODING};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc::UnboundedSender;
 
 use maki_config::providers::{Protocol, ProvidersConfig, configured_base_url};
 use maki_storage::id::SessionRef;
 
+use super::custom::{self, THINKING_FIELD};
 use super::openai::responses;
 use super::openai_compat::{DEFAULT_MAX_TOKENS_FIELD, OpenAiCompatConfig, OpenAiCompatProvider};
 use super::{KeyRotation, ResolvedAuth, Timeouts};
-use crate::model::{Model, ModelInfo, ThinkingSupport};
+use crate::headers::{HeaderError, header_name, parse_headers};
+use crate::model::{FactSource, Model, ModelEffort, ModelInfo, ThinkingSupport};
 use crate::model_registry;
 use crate::provider::{BoxFuture, Provider};
 use crate::spec::ProviderSpec;
 use crate::types::{EffortDialect, ThinkingFallback, dialect, merge_body};
-use crate::{AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse};
+use crate::{
+    AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
+    ThinkingConfig,
+};
 
 /// Where effort goes when a declaration names a dialect and no field: the
 /// openai chat API's own spelling.
@@ -35,14 +39,10 @@ const TRANSPORT_HEADERS: [HeaderName; 4] = [HOST, CONTENT_LENGTH, TRANSFER_ENCOD
 /// than a request.
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {
-    #[error("'{0}' is not a valid header name")]
-    HeaderName(String),
+    #[error(transparent)]
+    Header(#[from] HeaderError),
     #[error("header '{0}' is framing the HTTP client sets, and cannot be declared")]
     TransportHeader(String),
-    #[error("header '{0}' must have a value of visible ASCII")]
-    HeaderValue(String),
-    #[error("header '{0}' is declared twice")]
-    DuplicateHeader(String),
     #[error("effort field '{0}' must be a dotted path of non-empty keys, e.g. `reasoning.effort`")]
     EffortField(String),
     #[error("unknown thinking dialect '{name}' (expected one of {expected})")]
@@ -63,6 +63,8 @@ pub struct OpenAiWire {
     /// `None` asks for `stream_options.include_usage`, which every openai
     /// endpoint worth billing for supports.
     pub include_stream_usage: Option<bool>,
+    /// Read `usage.cost` from the stream as the turn's USD bill.
+    pub usage_cost: bool,
     /// How this provider's API spells reasoning effort. Stating it replaces
     /// the generic thinking pass, see [`Self::apply_body`].
     pub thinking: Option<ThinkingWire>,
@@ -75,7 +77,6 @@ pub struct OpenAiWire {
     pub headers: HeaderMap,
     /// Merged into every request body before the thinking pass.
     pub extra_body: Option<Map<String, Value>>,
-    pub session_id: Option<SessionCarrier>,
     /// Model id prefix to what the model can do about thinking, for a
     /// provider whose API knows better than the model table.
     pub thinking_overrides: BTreeMap<String, ThinkingSupport>,
@@ -92,6 +93,8 @@ pub struct ThinkingWire {
     )]
     pub dialect: &'static EffortDialect<'static>,
     #[serde(default)]
+    pub effort: Option<ModelEffort>,
+    #[serde(default)]
     pub field: EffortField,
     /// Send effort only to a model that supports thinking, for an API that
     /// rejects the field on any other.
@@ -105,18 +108,47 @@ pub struct ThinkingWire {
 pub struct EffortField(Box<[String]>);
 
 /// Where the session id rides, for a provider that routes a session to the
-/// same backend by it. Absent, the id is not sent at all.
-#[derive(Clone, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionCarrier {
-    Header(
-        #[serde(
-            serialize_with = "serialize_header_name",
-            deserialize_with = "deserialize_header_name"
-        )]
-        HeaderName,
-    ),
-    BodyField(String),
+/// same backend or keys its cache by it: headers, a body field, or both.
+/// Shared by declarations and native providers, so every provider stamps the
+/// id the same way. `Cow` so a native one is a `const`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionCarrier {
+    #[serde(
+        skip_serializing_if = "<[_]>::is_empty",
+        deserialize_with = "deserialize_session_headers"
+    )]
+    pub headers: Cow<'static, [Cow<'static, str>]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_field: Option<Cow<'static, str>>,
+}
+
+impl SessionCarrier {
+    /// Body last of the provider's own passes, so a thinking pass or an
+    /// extra body naming the same key loses to the session.
+    pub(crate) fn apply(
+        &self,
+        session: &SessionRef,
+        body: &mut Value,
+        auth: &mut ResolvedAuth,
+    ) -> Result<(), HeaderError> {
+        if let (Some(field), Some(object)) = (&self.body_field, body.as_object_mut()) {
+            object.insert(field.to_string(), json!(session.as_str()));
+        }
+        self.apply_headers(session, auth)
+    }
+
+    /// Set rather than appended, so a request carries each header once even
+    /// when the auth layer already named it.
+    pub(crate) fn apply_headers(
+        &self,
+        session: &SessionRef,
+        auth: &mut ResolvedAuth,
+    ) -> Result<(), HeaderError> {
+        self.headers
+            .iter()
+            .try_for_each(|name| auth.set_header(name, session.as_str()))
+    }
 }
 
 /// One request, as every pass after the codec's own body sees it. Built once
@@ -125,24 +157,49 @@ pub enum SessionCarrier {
 pub struct RequestCtx<'a> {
     pub model: &'a Model,
     pub opts: RequestOptions,
-    pub session: Option<&'a SessionRef>,
     /// What discovery reported for this model under this slug, looked up once
     /// here rather than by each pass that needs it.
     pub discovered: Option<ModelInfo>,
 }
 
 impl OpenAiWire {
+    /// Whether every field set here is one the responses codec honours: only
+    /// `thinking` (with the default field) and `thinking_overrides`. Body,
+    /// header and usage fields are chat-only, and a custom effort `field`
+    /// names a chat path the responses wire never sees. Destructured without
+    /// `..` like [`Self::apply_body`], so a new field does not compile until
+    /// someone decides.
+    pub(crate) fn responses_compatible(&self) -> bool {
+        let Self {
+            max_tokens_field,
+            include_stream_usage,
+            usage_cost,
+            thinking,
+            headers,
+            extra_body,
+            thinking_overrides: _,
+        } = self;
+        max_tokens_field.is_none()
+            && include_stream_usage.is_none()
+            && !usage_cost
+            && headers.is_empty()
+            && extra_body.is_none()
+            && thinking
+                .as_ref()
+                .is_none_or(|t| t.field == EffortField::default())
+    }
+
     /// Everything this declaration adds to a body the codec built. The static
     /// fragment goes in first, so a thinking pass that writes the same key
-    /// has the last word, and the session id last of all.
+    /// has the last word.
     pub(crate) fn apply_body(&self, body: &mut Value, ctx: &RequestCtx) {
         let Self {
             max_tokens_field: _,
             include_stream_usage: _,
+            usage_cost: _,
             thinking,
             headers: _,
             extra_body,
-            session_id,
             thinking_overrides: _,
         } = self;
         if let (Some(extra), Some(object)) = (extra_body, body.as_object_mut()) {
@@ -158,39 +215,12 @@ impl OpenAiWire {
                 .thinking
                 .apply_thinking(body, ctx.model, ThinkingFallback::None),
         }
-        if let (Some(SessionCarrier::BodyField(field)), Some(session)) = (session_id, ctx.session)
-            && let Some(object) = body.as_object_mut()
-        {
-            object.insert(field.clone(), json!(session.as_str()));
-        }
     }
 
-    /// The headers this declaration sends: the static ones, then the session
-    /// header when there is a session to carry.
-    pub(crate) fn request_headers<'a>(
-        &'a self,
-        session: Option<&'a SessionRef>,
-    ) -> Vec<(&'a str, &'a str)> {
-        let Self {
-            max_tokens_field: _,
-            include_stream_usage: _,
-            thinking: _,
-            headers,
-            extra_body: _,
-            session_id,
-            thinking_overrides: _,
-        } = self;
-        let session = match (session_id, session) {
-            (Some(SessionCarrier::Header(name)), Some(session)) => {
-                Some((name.as_str(), session.as_str()))
-            }
-            _ => None,
-        };
-        headers
-            .iter()
-            .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
-            .chain(session)
-            .collect()
+    /// The static headers this declaration sends, over maki's own and under
+    /// the credentials.
+    pub(crate) fn request_headers(&self) -> &HeaderMap {
+        &self.headers
     }
 
     /// Applied after everything else that shapes the model, so the provider's
@@ -198,6 +228,7 @@ impl OpenAiWire {
     pub(crate) fn adjust_model(&self, model: &mut Model) {
         if let Some(support) = self.thinking_override(&model.id) {
             model.thinking_override = Some(support);
+            model.sources.thinking = FactSource::Table;
         }
     }
 
@@ -213,21 +244,47 @@ impl OpenAiWire {
 }
 
 impl ThinkingWire {
-    /// The declared dialect, narrowed by what discovery listed for the model,
+    fn dialect_for<'a>(&'a self, discovered: Option<&'a ModelInfo>) -> EffortDialect<'a> {
+        let declared = match self.effort.as_ref() {
+            Some(effort) => effort.refine(self.dialect),
+            None => self.dialect.clone(),
+        };
+        match discovered.and_then(|row| row.effort.as_ref()) {
+            Some(effort) => effort.refine(&declared),
+            None => declared,
+        }
+    }
+
+    pub(crate) fn sends(
+        &self,
+        discovered: Option<&ModelInfo>,
+        choice: ThinkingConfig,
+    ) -> ThinkingConfig {
+        self.dialect_for(discovered).sends(choice)
+    }
+
+    /// The declared dialect, refined by what discovery listed for the model,
     /// renders the effort: one snap, against the levels the model accepts.
     fn apply(&self, body: &mut Value, ctx: &RequestCtx) {
         if self.requires_support && !ctx.model.supports_thinking() {
             return;
         }
-        let dialect = match ctx.discovered.as_ref().and_then(|row| row.effort.as_ref()) {
-            Some(effort) => effort.refine(self.dialect),
-            None => self.dialect.clone(),
-        };
+        let dialect = self.dialect_for(ctx.discovered.as_ref());
         if let Some(effort) = ctx.opts.thinking.effort_str(&dialect, ctx.model)
             && let Some(object) = body.as_object_mut()
         {
             self.field.write(object, effort);
         }
+    }
+
+    /// The responses wire's share: the dialect rendered as the standard
+    /// `reasoning` block, narrowed by what discovery listed for the model.
+    fn apply_responses(&self, body: &mut Value, ctx: &RequestCtx) {
+        if self.requires_support && !ctx.model.supports_thinking() {
+            return;
+        }
+        let dialect = self.dialect_for(ctx.discovered.as_ref());
+        responses::apply_responses_reasoning(body, ctx.opts.thinking, ctx.model, &dialect);
     }
 }
 
@@ -296,29 +353,18 @@ fn deserialize_dialect<'de, D: Deserializer<'de>>(
 }
 
 fn declared_header_name(name: &str) -> Result<HeaderName, WireError> {
-    let parsed = HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| WireError::HeaderName(name.to_owned()))?;
+    let parsed = header_name(name)?;
     if TRANSPORT_HEADERS.contains(&parsed) {
         return Err(WireError::TransportHeader(name.to_owned()));
     }
     Ok(parsed)
 }
 
-/// Visible ASCII only, so every value [`OpenAiWire::request_headers`] hands on
-/// renders as text.
 fn declared_headers(declared: BTreeMap<String, String>) -> Result<HeaderMap, WireError> {
-    let mut headers = HeaderMap::with_capacity(declared.len());
-    for (name, value) in declared {
-        let parsed = declared_header_name(&name)?;
-        let value = HeaderValue::from_str(&value)
-            .ok()
-            .filter(|value| value.to_str().is_ok())
-            .ok_or_else(|| WireError::HeaderValue(name.clone()))?;
-        if headers.insert(parsed, value).is_some() {
-            return Err(WireError::DuplicateHeader(name));
-        }
+    for name in declared.keys() {
+        declared_header_name(name)?;
     }
-    Ok(headers)
+    Ok(parse_headers(declared)?)
 }
 
 fn serialize_headers<S: Serializer>(headers: &HeaderMap, serializer: S) -> Result<S::Ok, S::Error> {
@@ -333,17 +379,19 @@ fn deserialize_headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hea
     declared_headers(BTreeMap::deserialize(deserializer)?).map_err(D::Error::custom)
 }
 
-fn serialize_header_name<S: Serializer>(
-    name: &HeaderName,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(name.as_str())
-}
-
-fn deserialize_header_name<'de, D: Deserializer<'de>>(
+/// Validated like a declared header and kept in canonical lowercase, so
+/// [`SessionCarrier::apply_headers`] matches the auth layer's own names.
+fn deserialize_session_headers<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<HeaderName, D::Error> {
-    declared_header_name(&String::deserialize(deserializer)?).map_err(D::Error::custom)
+) -> Result<Cow<'static, [Cow<'static, str>]>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|name| {
+            declared_header_name(name)
+                .map(|parsed| Cow::Owned(parsed.as_str().to_owned()))
+                .map_err(D::Error::custom)
+        })
+        .collect()
 }
 
 /// Everything a provider declaration tells the codec about its wire: what an
@@ -370,6 +418,10 @@ pub struct CodecOptions {
     /// Only the `openai` codec reads it, and registration refuses one stated
     /// for any other.
     pub openai: OpenAiWire,
+    /// Read by every codec but google, which registration refuses it for.
+    pub session_id: SessionCarrier,
+    /// Read only by the responses codec, which registration enforces.
+    pub replay_reasoning: bool,
     pub build_body: Option<Arc<dyn BodyHook>>,
 }
 
@@ -386,6 +438,8 @@ impl CodecOptions {
             slug,
             system_prefix: None,
             openai: OpenAiWire::default(),
+            session_id: SessionCarrier::default(),
+            replay_reasoning: false,
             build_body: None,
         }
     }
@@ -425,6 +479,7 @@ fn compat_config(options: &CodecOptions) -> OpenAiCompatConfig {
             .clone()
             .map_or(Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD), Cow::Owned),
         include_stream_usage: options.openai.include_stream_usage.unwrap_or(true),
+        usage_cost: options.openai.usage_cost,
         provider_name: options.provider_name.clone(),
     }
 }
@@ -441,7 +496,8 @@ pub fn build(
         Protocol::Anthropic => Box::new(
             super::anthropic::Anthropic::with_auth(auth, timeouts)
                 .with_fallback_base_url(fallback_base_url(&options))
-                .with_system_prefix(options.system_prefix),
+                .with_system_prefix(options.system_prefix)
+                .with_session_id(options.session_id),
         ),
         Protocol::Openai | Protocol::OpenaiResponses => Box::new(CompatProvider {
             compat: OpenAiCompatProvider::new(compat_config(&options), timeouts),
@@ -449,6 +505,8 @@ pub fn build(
             protocol: options.protocol,
             system_prefix: options.system_prefix,
             openai: options.openai,
+            session_id: options.session_id,
+            replay_reasoning: options.replay_reasoning,
             build_body: options.build_body,
         }),
         Protocol::Google => Box::new(
@@ -472,7 +530,32 @@ pub(crate) struct CompatProvider {
     protocol: Protocol,
     system_prefix: Option<String>,
     openai: OpenAiWire,
+    session_id: SessionCarrier,
+    replay_reasoning: bool,
     build_body: Option<Arc<dyn BodyHook>>,
+}
+
+impl CompatProvider {
+    /// GLM and Kimi keep reasoning unless they get the default `thinking`
+    /// block, but LiteLLM in front of Azure answers any field it does not know
+    /// with a 400, so the block is offered and dropped on refusal.
+    async fn stream_chat(
+        &self,
+        model: &Model,
+        headers: &HeaderMap,
+        body: Value,
+        event_tx: &UnboundedSender<ProviderEvent>,
+        auth: &ResolvedAuth,
+    ) -> Result<StreamResponse, AgentError> {
+        let thinking_keys: &[&str] = if custom::carries_undeclared_thinking(model, &body) {
+            &[THINKING_FIELD]
+        } else {
+            &[]
+        };
+        self.compat
+            .stream_with_thinking_retry(model, headers, body, thinking_keys, event_tx, auth)
+            .await
+    }
 }
 
 #[warn(clippy::missing_trait_methods)]
@@ -483,7 +566,7 @@ impl Provider for CompatProvider {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
@@ -494,7 +577,6 @@ impl Provider for CompatProvider {
             let ctx = RequestCtx {
                 model,
                 opts,
-                session: session_id,
                 discovered: model_registry::discovered(&self.compat.config().slug, &model.id),
             };
 
@@ -507,14 +589,27 @@ impl Provider for CompatProvider {
                 if !resolved.is_empty() {
                     auth.base_url = Some(resolved);
                 }
-                let mut body = responses::build_body(model, messages, system, tools);
-                // TODO: wire thinking budget into responses API when llama.cpp supports it
+                let mut body = responses::build_body(
+                    model,
+                    messages,
+                    system,
+                    tools,
+                    self.replay_reasoning,
+                    responses::SystemChannel::Instructions,
+                );
+                if let Some(thinking) = &self.openai.thinking {
+                    thinking.apply_responses(&mut body, &ctx);
+                }
+                if let Some(session) = session_id {
+                    self.session_id.apply(session, &mut body, &mut auth)?;
+                }
                 if let Some(hook) = &self.build_body {
                     body = hook.call(body, &ctx).await?;
                 }
                 return responses::do_stream(
                     self.compat.client(),
                     model,
+                    &HeaderMap::new(),
                     &body,
                     event_tx,
                     &auth,
@@ -527,14 +622,19 @@ impl Provider for CompatProvider {
                 self.compat
                     .build_body(model, messages, system, tools, opts.thinking, auth.top_p);
             self.openai.apply_body(&mut body, &ctx);
+            if let Some(session) = session_id {
+                self.session_id.apply(session, &mut body, &mut auth)?;
+            }
             if let Some(hook) = &self.build_body {
                 body = hook.call(body, &ctx).await?;
             }
-            let headers = self.openai.request_headers(session_id);
-            self.compat
-                .do_stream(model, &headers, &body, event_tx, &auth)
+            self.stream_chat(model, self.openai.request_headers(), body, event_tx, &auth)
                 .await
         })
+    }
+
+    fn needs_model_discovery(&self) -> bool {
+        false
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
@@ -567,6 +667,10 @@ impl Provider for CompatProvider {
     fn adjust_model(&self, model: &mut Model) {
         self.openai.adjust_model(model);
     }
+
+    fn served_context_window<'a>(&'a self, _model: &'a Model) -> BoxFuture<'a, Option<u32>> {
+        Box::pin(async { None })
+    }
 }
 
 #[cfg(test)]
@@ -577,14 +681,16 @@ mod tests {
 
     use super::super::plugin::PluginAuth;
     use super::*;
+    use crate::headers::header_pairs;
     use crate::model::ModelEffort;
     use crate::{Effort, ThinkingConfig};
 
     const TITLE_HEADER: &str = "X-Title";
     const AFFINITY_HEADER: &str = "x-affinity";
     const SAFE_VALUE: &str = "maki";
-    const SESSION_FIELD: &str = "session_id";
     const MODEL_SPEC: &str = "xai/grok-4.6";
+
+    const FULL_LADDER: &[Effort] = &Effort::ALL;
 
     /// One slug per case: `<SLUG>_BASE_URL` is process-wide, and these run in
     /// one process under `cargo test`.
@@ -665,7 +771,6 @@ mod tests {
                 thinking,
                 ..RequestOptions::default()
             },
-            session: None,
             discovered: None,
         }
     }
@@ -677,8 +782,7 @@ mod tests {
     #[test_case("content-length", SAFE_VALUE, WireError::TransportHeader("content-length".into()) ; "content_length")]
     #[test_case("Transfer-Encoding", SAFE_VALUE, WireError::TransportHeader("Transfer-Encoding".into()) ; "transfer_encoding")]
     #[test_case("connection", SAFE_VALUE, WireError::TransportHeader("connection".into()) ; "connection")]
-    #[test_case("bad header", SAFE_VALUE, WireError::HeaderName("bad header".into()) ; "space_in_the_name")]
-    #[test_case(TITLE_HEADER, "caf\u{e9}", WireError::HeaderValue(TITLE_HEADER.into()) ; "non_ascii_value")]
+    #[test_case("bad header", SAFE_VALUE, WireError::Header(HeaderError::Name("bad header".into())) ; "space_in_the_name")]
     fn a_header_the_wire_cannot_carry_is_refused(name: &str, value: &str, expected: WireError) {
         let error = wire(json!({ "headers": { name: value } }))
             .err()
@@ -698,49 +802,48 @@ mod tests {
         );
     }
 
-    /// The static headers go out under their canonical names, and the session
-    /// header after them, only when there is a session to carry.
-    #[test]
-    fn declared_headers_and_the_session_header_are_sent() {
-        let wire = wire(json!({
-            "headers": { TITLE_HEADER: SAFE_VALUE },
-            "session_id": { "header": AFFINITY_HEADER },
-        }))
-        .unwrap();
-        let session = SessionRef::generate();
+    /// Every field the responses wire cannot spell is refused, not dropped.
+    #[test_case(json!({}), true ; "nothing_declared")]
+    #[test_case(json!({ "thinking": { "dialect": "high-only" } }), true ; "the_dialect")]
+    #[test_case(json!({ "thinking": { "dialect": "high-only", "field": DEFAULT_EFFORT_FIELD } }), true ; "the_default_effort_field")]
+    #[test_case(json!({ "thinking_overrides": { "small-": "no" } }), true ; "the_overrides")]
+    #[test_case(json!({ "max_tokens_field": "max_output_tokens" }), false ; "max_tokens_field")]
+    #[test_case(json!({ "include_stream_usage": true }), false ; "include_stream_usage")]
+    #[test_case(json!({ "usage_cost": true }), false ; "usage_cost")]
+    #[test_case(json!({ "headers": { TITLE_HEADER: SAFE_VALUE } }), false ; "headers")]
+    #[test_case(json!({ "extra_body": { "cache_control": { "type": "ephemeral" } } }), false ; "extra_body")]
+    #[test_case(json!({ "thinking": { "dialect": "high-only", "field": "reasoning.effort" } }), false ; "a_custom_effort_field")]
+    fn the_responses_wire_takes_only_the_thinking_half(declared: Value, honoured: bool) {
+        assert_eq!(wire(declared).unwrap().responses_compatible(), honoured);
+    }
 
+    #[test]
+    fn declared_headers_are_sent_under_canonical_names() {
+        let wire = wire(json!({ "headers": { TITLE_HEADER: SAFE_VALUE } })).unwrap();
+
+        let sent: Vec<_> = header_pairs(wire.request_headers()).collect();
         assert_eq!(
-            wire.request_headers(None),
+            sent,
             [(TITLE_HEADER.to_ascii_lowercase().as_str(), SAFE_VALUE)]
-        );
-        assert_eq!(
-            wire.request_headers(Some(&session)),
-            [
-                (TITLE_HEADER.to_ascii_lowercase().as_str(), SAFE_VALUE),
-                (AFFINITY_HEADER, session.as_str()),
-            ]
         );
     }
 
-    /// The static fragment, the effort under a nested path that keeps its
-    /// siblings, and the session id in the body.
+    /// The static fragment, and the effort under a nested path that keeps its
+    /// siblings.
     #[test]
     fn the_declared_body_options_reach_the_body() {
         let wire = wire(json!({
             "thinking": { "dialect": "standard", "field": "reasoning.effort" },
             "extra_body": { "reasoning": { "exclude": true }, "cache_control": { "type": "ephemeral" } },
-            "session_id": { "body_field": SESSION_FIELD },
         }))
         .unwrap();
         let model = curated_model();
-        let session = SessionRef::generate();
-        let ctx = RequestCtx {
-            session: Some(&session),
-            ..ctx(&model, ThinkingConfig::Effort(Effort::High))
-        };
         let mut body = json!({ "model": model.id });
 
-        wire.apply_body(&mut body, &ctx);
+        wire.apply_body(
+            &mut body,
+            &ctx(&model, ThinkingConfig::Effort(Effort::High)),
+        );
 
         assert_eq!(
             body,
@@ -748,9 +851,58 @@ mod tests {
                 "model": model.id,
                 "reasoning": { "exclude": true, "effort": "high" },
                 "cache_control": { "type": "ephemeral" },
-                SESSION_FIELD: session.as_str(),
             })
         );
+    }
+
+    fn carrier(authored: Value) -> Result<SessionCarrier, String> {
+        serde_json::from_value(authored).map_err(|e| e.to_string())
+    }
+
+    /// A provider whose cache keys off a body field while it routes by
+    /// headers declares them together. Each header is set once, over one
+    /// the auth layer already named.
+    #[test]
+    fn the_session_id_rides_every_header_and_the_body_field() {
+        const CACHE_KEY_FIELD: &str = "prompt_cache_key";
+        const SECOND_HEADER: &str = "X-Request-Group";
+        const STALE_VALUE: &str = "stale";
+        let carrier = carrier(json!({
+            "headers": [AFFINITY_HEADER, SECOND_HEADER],
+            "body_field": CACHE_KEY_FIELD,
+        }))
+        .unwrap();
+        let session = SessionRef::generate();
+        let mut auth = ResolvedAuth::new(
+            DECLARED_SLUG,
+            vec![(AFFINITY_HEADER.to_owned(), STALE_VALUE.to_owned())],
+        )
+        .unwrap();
+        let mut body = json!({});
+
+        carrier.apply(&session, &mut body, &mut auth).unwrap();
+
+        assert_eq!(body, json!({ CACHE_KEY_FIELD: session.as_str() }));
+        let sent: Vec<_> = auth.headers().collect();
+        assert_eq!(
+            sent,
+            [
+                (AFFINITY_HEADER, session.as_str()),
+                (
+                    SECOND_HEADER.to_ascii_lowercase().as_str(),
+                    session.as_str()
+                ),
+            ]
+        );
+    }
+
+    #[test_case("Host", WireError::TransportHeader("Host".into()) ; "transport_header")]
+    #[test_case("bad header", WireError::Header(HeaderError::Name("bad header".into())) ; "invalid_name")]
+    fn a_session_header_the_wire_cannot_carry_is_refused(name: &str, expected: WireError) {
+        let error = carrier(json!({ "headers": [name] }))
+            .err()
+            .unwrap_or_default();
+        assert!(error.contains(&expected.to_string()), "{error}");
     }
 
     #[test_case(false, true ; "sent_to_any_model_by_default")]
@@ -772,20 +924,28 @@ mod tests {
         assert_eq!(body.get(DEFAULT_EFFORT_FIELD).is_some(), sent, "{body}");
     }
 
-    /// A listed model's levels replace the declared ones before the one snap,
-    /// so a level past the declared ceiling still goes out.
-    #[test_case(Some(vec![Effort::High, Effort::XHigh]), "xhigh" ; "listed_levels_refine_the_dialect")]
-    #[test_case(None, "high" ; "unlisted_model_keeps_the_declared_dialect")]
-    fn a_discovered_effort_refines_the_declared_dialect(
-        listed: Option<Vec<Effort>>,
+    /// Declared levels replace the dialect's, then a listed model's replace
+    /// those, before the one snap.
+    #[test_case(None, None, "high" ; "unlisted_keeps_the_declared_dialect")]
+    #[test_case(Some(FULL_LADDER), None, "max" ; "declared_levels_alone")]
+    #[test_case(Some(&[Effort::High, Effort::XHigh]), None, "xhigh" ; "declared_levels_cap_the_dialect")]
+    #[test_case(Some(FULL_LADDER), Some(&[Effort::High]), "high" ; "listed_levels_narrow_the_declared_ones")]
+    #[test_case(Some(&[Effort::High]), Some(FULL_LADDER), "max" ; "listed_levels_widen_the_declared_ones")]
+    fn a_declared_effort_refines_the_dialect_before_a_listed_one(
+        declared: Option<&[Effort]>,
+        listed: Option<&[Effort]>,
         expected: &str,
     ) {
-        let wire = wire(json!({ "thinking": { "dialect": "prefer-high" } })).unwrap();
+        let mut thinking = json!({ "dialect": "standard" });
+        if let Some(levels) = declared {
+            thinking["effort"] = json!({ "supported": levels });
+        }
+        let wire = wire(json!({ "thinking": thinking })).unwrap();
         let model = curated_model();
         let ctx = RequestCtx {
-            discovered: Some(ModelInfo {
-                effort: listed.map(|supported| ModelEffort {
-                    supported,
+            discovered: listed.map(|supported| ModelInfo {
+                effort: Some(ModelEffort {
+                    supported: supported.to_vec(),
                     send_off: None,
                 }),
                 ..ModelInfo::id_only(model.id.clone())
@@ -811,5 +971,15 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(wire.thinking_override(model_id), expected);
+    }
+
+    #[test_case(json!({}), false ; "off_by_default")]
+    #[test_case(json!({ "usage_cost": true }), true ; "enabled_when_declared")]
+    fn compat_config_forwards_usage_cost(authored: Value, expected: bool) {
+        let options = CodecOptions {
+            openai: wire(authored).unwrap(),
+            ..CodecOptions::new(Protocol::Openai, DECLARED_SLUG)
+        };
+        assert_eq!(compat_config(&options).usage_cost, expected);
     }
 }

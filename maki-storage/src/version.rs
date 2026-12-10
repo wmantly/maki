@@ -1,9 +1,7 @@
-use std::io;
-use std::process::Command;
 use std::time::Duration;
 
-use isahc::config::{Configurable, VersionNegotiation};
-use isahc::{AsyncReadResponseExt, ReadResponseExt, Request};
+use reqwest::redirect::Policy;
+use reqwest::{Client, ClientBuilder, RequestBuilder};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// This fork carries the remote-control/anchor features upstream lacks, so
@@ -13,6 +11,11 @@ pub const DEFAULT_REPO: &str = "wmantly/maki";
 pub const REPO_ENV: &str = "MAKI_INSTALL_REPO";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const USER_AGENT: &str = "maki";
+
+/// Set `MAKI_DISABLE_UPDATE` at build time to anything but empty or `0` to turn off
+/// self-update, rollback and the startup version check, e.g. in distro packages.
+pub const UPDATE_DISABLED: bool = is_disable_flag(option_env!("MAKI_DISABLE_UPDATE"));
 
 fn update_repo() -> String {
     std::env::var(REPO_ENV)
@@ -41,11 +44,7 @@ fn releases_url() -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum VersionError {
     #[error("HTTP request failed: {0}")]
-    Http(#[from] isahc::Error),
-    #[error("failed to build request: {0}")]
-    Request(#[from] isahc::http::Error),
-    #[error("failed to read response: {0}")]
-    Io(#[from] std::io::Error),
+    Http(#[from] reqwest::Error),
     #[error("server returned HTTP {0}")]
     Status(u16),
     #[error("invalid response: {0}")]
@@ -54,10 +53,17 @@ pub enum VersionError {
     Json(#[from] serde_json::Error),
 }
 
+const fn is_disable_flag(value: Option<&str>) -> bool {
+    match value {
+        Some(v) => !matches!(v.as_bytes(), [] | [b'0']),
+        None => false,
+    }
+}
+
 /// True when `latest` is a newer version than `current` under semver,
-/// including the fork's `-rc.N` pre-release line: `0.5.0-rc.14` is newer than
-/// `0.5.0-rc.13`, and any release outranks its own pre-releases. Malformed
-/// input is not newer.
+/// including the fork's `-anchor-N` pre-release line: `0.7.4-anchor-14` is
+/// newer than `0.7.4-anchor-13`, and any release outranks its own
+/// pre-releases. Malformed input is not newer.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     match (Version::parse(latest), Version::parse(current)) {
         (Some(l), Some(c)) => l > c,
@@ -162,21 +168,24 @@ impl Version {
     }
 }
 
-fn client() -> Result<isahc::HttpClient, VersionError> {
-    Ok(isahc::HttpClient::builder()
+/// Redirects stay off.
+pub fn client() -> ClientBuilder {
+    Client::builder()
+        .redirect(Policy::none())
+        .user_agent(USER_AGENT)
+}
+
+fn version_client() -> Result<Client, VersionError> {
+    Ok(client()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
         .build()?)
 }
 
-fn request() -> Result<isahc::Request<()>, VersionError> {
-    let url = releases_url();
-    Ok(Request::get(url.as_str())
+fn request(client: &Client) -> RequestBuilder {
+    client
+        .get(releases_url())
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "maki")
-        .body(())?)
 }
 
 fn parse_tag(bytes: &[u8]) -> Result<String, VersionError> {
@@ -188,41 +197,8 @@ fn parse_tag(bytes: &[u8]) -> Result<String, VersionError> {
     Ok(tag.strip_prefix('v').unwrap_or(tag).to_owned())
 }
 
-/// Fallback for TLS-inspecting proxies (e.g. Cloudflare WARP): system `curl`
-/// trusts the OS certificate store, which our statically linked OpenSSL
-/// cannot read. Callers keep their original error when this also fails,
-/// since the TLS error is the useful one to show.
-pub fn curl_fetch(url: &str) -> io::Result<Vec<u8>> {
-    let max_time = CONNECT_TIMEOUT + REQUEST_TIMEOUT;
-    let out = Command::new("curl")
-        .args(["-fsSL", "-A", "maki", "--max-time"])
-        .arg(max_time.as_secs().to_string())
-        .arg(url)
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "curl failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(out.stdout)
-}
-
-pub fn fetch_latest() -> Result<String, VersionError> {
-    let bytes = fetch_bytes().or_else(|e| curl_fetch(&releases_url()).map_err(|_| e))?;
-    parse_tag(&bytes)
-}
-
-fn fetch_bytes() -> Result<Vec<u8>, VersionError> {
-    let mut resp = client()?.send(request()?)?;
-    if !resp.status().is_success() {
-        return Err(VersionError::Status(resp.status().as_u16()));
-    }
-    Ok(resp.bytes()?)
-}
-
-pub async fn fetch_latest_async() -> Result<String, VersionError> {
-    let mut resp = client()?.send_async(request()?).await?;
+pub async fn fetch_latest() -> Result<String, VersionError> {
+    let resp = request(&version_client()?).send().await?;
     if !resp.status().is_success() {
         return Err(VersionError::Status(resp.status().as_u16()));
     }
@@ -254,5 +230,14 @@ mod tests {
     #[test_case("0.5.1-anchor-2", "0.5.1-anchor-19", false ; "anchor_suffix_two_digit_beats_higher_looking_string")]
     fn is_newer_cases(latest: &str, current: &str, expected: bool) {
         assert_eq!(is_newer(latest, current), expected);
+    }
+
+    #[test_case(None, false ; "unset")]
+    #[test_case(Some(""), false ; "empty")]
+    #[test_case(Some("0"), false ; "zero")]
+    #[test_case(Some("1"), true ; "one")]
+    #[test_case(Some("true"), true ; "word")]
+    fn is_disable_flag_cases(value: Option<&str>, expected: bool) {
+        assert_eq!(is_disable_flag(value), expected);
     }
 }

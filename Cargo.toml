@@ -1,20 +1,19 @@
 [package]
 name = "maki"
 version.workspace = true
-edition = "2024"
-authors = ["Tony Solomonik <tony.solomonik@gmail.com>"]
+edition.workspace = true
+authors.workspace = true
 description = "AI coding agent. Native Rust TUI. Immediate startup, 60 FPS, low memory."
-license = "MIT"
-repository = "https://github.com/tontinton/maki"
+license.workspace = true
+repository.workspace = true
 homepage = "https://maki.sh"
 readme = "README.md"
 keywords = ["ai", "agent", "cli", "tui", "coding"]
 categories = ["command-line-utilities", "development-tools"]
-rust-version = "1.99"
+rust-version.workspace = true
 
-[[bin]]
-name = "maki"
-path = "src/main.rs"
+[lints]
+workspace = true
 
 [dependencies]
 maki-ui = { workspace = true }
@@ -31,14 +30,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-smol = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
 tempfile = { workspace = true }
-isahc = { workspace = true }
+reqwest = { workspace = true }
 thiserror = { workspace = true }
-libc = { workspace = true }
 uuid = { workspace = true }
-flume = { workspace = true }
-open = { workspace = true }
 unicode-width = { workspace = true }
 
 # isahc's `static-ssl` feature is supposed to make curl-sys build a vendored
@@ -50,8 +47,12 @@ unicode-width = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 openssl-sys = { version = "0.9", features = ["vendored"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+rustix = { workspace = true }
+
 [dev-dependencies]
-maki-config = { workspace = true, features = ["test-util"] }
+insta = { workspace = true }
 test-case = { workspace = true }
 
 [workspace]
@@ -60,29 +61,63 @@ members = [
   "maki-agent",
   "maki-anchor",
   "maki-config",
+  "maki-config-macro",
   "maki-docgen",
   "maki-highlight",
   "maki-interpreter",
   "maki-lua",
+  "maki-lua-macro",
   "maki-markdown",
   "maki-otel",
   "maki-pack",
   "maki-providers",
   "maki-remote",
   "maki-storage",
-  "maki-config-macro",
-  "maki-lua-macro",
   "maki-ui",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.6.0-anchor-5"
+version = "0.7.4-anchor-1"
 edition = "2024"
 authors = ["Tony Solomonik <tony.solomonik@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/tontinton/maki"
 rust-version = "1.99"
+
+[workspace.lints.rust]
+ambiguous_negative_literals = "warn"
+
+[workspace.lints.clippy]
+case_sensitive_file_extension_comparisons = "warn"
+checked_conversions = "warn"
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+debug_assert_with_mut_call = "warn"
+empty_drop = "warn"
+enum_glob_use = "warn"
+explicit_into_iter_loop = "warn"
+fallible_impl_from = "warn"
+filter_map_next = "warn"
+flat_map_option = "warn"
+ignore_without_reason = "warn"
+iter_filter_is_ok = "warn"
+iter_filter_is_some = "warn"
+large_stack_arrays = "warn"
+manual_instant_elapsed = "warn"
+mem_forget = "warn"
+mutex_integer = "warn"
+non_std_lazy_statics = "warn"
+option_as_ref_cloned = "warn"
+rc_mutex = "warn"
+read_zero_byte_vec = "warn"
+redundant_else = "warn"
+same_functions_in_if_condition = "warn"
+should_panic_without_expect = "warn"
+todo = "warn"
+unnecessary_join = "warn"
+unnecessary_self_imports = "warn"
+wildcard_imports = "warn"
 
 [workspace.dependencies]
 maki-agent = { path = "maki-agent" }
@@ -105,8 +140,8 @@ serde_json = "1"
 bs58 = "0.5"
 uuid = { version = "1", default-features = false, features = ["std", "v7"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
-crossterm = { version = "0.29", features = ["osc52"] }
+ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.29", features = ["osc52", "event-stream"] }
 color-eyre = { version = "0.6", default-features = false, features = ["track-caller"] }
 termini = "1"
 thiserror = "2"
@@ -115,18 +150,16 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
 argon2 = "0.5"
-subtle = "2"
-hmac = { version = "0.13", default-features = false }
 base64 = "0.23"
-num-bigint = "0.4"
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 url = "2"
 getrandom = "0.4"
 fastrand = "2"
 test-case = "3"
+insta = { version = "1", features = ["json"] }
 ignore = "0.4"
 strum = { version = "0.28", features = ["derive"] }
-htmd = "0.5"
+htmd = "0.7"
 tempfile = "3"
 tiny_http = { version = "0.12" }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake", "url", "native-tls"] }
@@ -141,32 +174,50 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 similar = { version = "3", features = ["inline", "unicode"] }
 jsonrepair = { version = "0.1", default-features = false, features = ["serde"] }
-jsonschema = { version = "0.58", default-features = false }
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
+jsonschema = { version = "0.64", default-features = false }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
 keyring = "4"
-arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 fast_qr = { version = "0.14", features = ["svg"] }
 flume = { version = "0.12", default-features = false, features = ["async", "select"] }
 pin-project-lite = "0.2"
-rustix = { version = "1", default-features = false, features = ["process"] }
-humantime = "2"
+rustix = { version = "1", features = ["event", "fs", "process", "stdio"] }
 semver = "1"
-toml = "1.1"
+toml = "1"
 toml_edit = "0.25"
-smol = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "net", "io-util", "io-std", "signal", "fs"] }
 arc-swap = "1"
 bitflags = "2"
-event-listener = "5"
-futures-lite = "2"
+bytes = "1"
 futures = "0.3"
-isahc = { version = "2.0", default-features = false, features = ["text-decoding", "static-curl", "rustls-tls", "http2"] }
-flate2 = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rmcp = { version = "3", default-features = false, features = ["client", "auth", "reqwest", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
+oauth2 = { version = "5", default-features = false }
+async-trait = "0.1"
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+sse-stream = "0.3"
+socket2 = "0.6"
+aws-config = { version = "1", features = ["credentials-login"] }
+aws-credential-types = "1"
+aws-sigv4 = { version = "1", default-features = false, features = ["sign-http"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "logs"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "logs", "grpc-tonic", "gzip-tonic", "tls-aws-lc", "tls-roots", "http-proto", "http-json", "gzip-http", "reqwest-blocking-client", "reqwest-rustls", "internal-logs"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "with-serde", "metrics", "logs"] }
+http = "1"
+percent-encoding = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-platform-verifier = { version = "0.7", default-features = false }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
-windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.101", features = ["Win32_Globalization"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
-open = "5"
+webbrowser = "1.2"
 criterion = { version = "0.8", features = ["html_reports"] }
 etcetera = "0.11"
 dotenvy = "0.15"
@@ -175,46 +226,48 @@ include_dir = "0.7"
 mlua = { version = "0.12", features = ["luau", "luau-jit", "async", "send", "serde"] }
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
-tree-sitter-c-sharp = "0.23"
-tree-sitter-clojure-orchard = "0.2.8"
+tree-sitter-c-sharp = "0.24"
+tree-sitter-clojure-orchard = "0.2"
 tree-sitter-cpp = "0.23"
 tree-sitter-elixir = "0.3"
-tree-sitter-gleam = "1.0"
+tree-sitter-gleam = "1"
 tree-sitter-go = "0.25"
 tree-sitter-html = "0.23"
 tree-sitter-java = "0.23"
 tree-sitter-javascript = "0.25"
-tree-sitter-kotlin-ng = "1.1"
+tree-sitter-kotlin-ng = "1"
 tree-sitter-lua = "0.5"
 tree-sitter-md = "0.5"
-tree-sitter-nix = "0.3.0"
-tree-sitter-php = "0.24"
+tree-sitter-nix = "0.3"
+tree-sitter-php = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-ruby = "0.23"
 tree-sitter-rust = "0.24"
 tree-sitter-scala = "0.26"
 tree-sitter-sequel = "0.3"
-tree-sitter-starlark = "1.3"
+tree-sitter-starlark = "1"
 tree-sitter-swift = "0.7"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-typescript = "0.23"
 tree-sitter-vlang = "0.1"
-tree-sitter-zig = "1.1"
-tree-sitter-dart = "0.2.0"
-tree-sitter-yaml = "0.7.2"
-tree-sitter-containerfile = "0.9.2"
+tree-sitter-zig = "1"
+tree-sitter-dart = "0.3"
+tree-sitter-yaml = "0.7"
+tree-sitter-containerfile = "0.9"
 tree-sitter-css = "0.25"
-tree-sitter-hcl = "1.1"
+tree-sitter-hcl = "1"
 tree-sitter-json = "0.24"
-tree-sitter-make = "1.1"
-monty = { git = "https://github.com/pydantic/monty.git", tag = "v0.0.23", package = "monty" }
-monty-types = { git = "https://github.com/pydantic/monty.git", tag = "v0.0.23", package = "monty-types" }
-notify = { version = "9.0.0-rc.5", default-features = false, features = ["flume", "macos_fsevent"] }
-serde_yaml = "0.9"
+tree-sitter-make = "1"
+monty = "1"
+monty-types = "1"
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
+notify-rust = "4"
+serde-saphyr = { version = "2", default-features = false }
+serde-value = "0.7"
+serde_path_to_error = "0.1"
+indexmap = { version = "2", features = ["serde"] }
 shell-words = "1"
-agent-client-protocol-schema = "1.10"
-
-wait-timeout = "0.2"
+agent-client-protocol-schema = "1"
 inventory = "0.3"
 
 [profile.bench]
@@ -227,10 +280,24 @@ debug = true
 debug = false
 
 # `cc` reads DEBUG from here and passes -g when it is on, which covers the C
-# and C++ we build from source: aws-lc, curl, Luau and 30 tree-sitter
+# and C++ we build from source: aws-lc, Luau and 30 tree-sitter
 # grammars. Those static archives held the bulk of the bytes.
 [profile.dev.build-override]
 debug = false
+
+# Fat LTO made the UI hot paths about 8% faster and the binary 8% smaller, but
+# its 2.5 minutes of link time on an M3 Pro were too much for `cargo install`
+# and `cargo build --release`. Thin LTO keeps part of the gain at a fraction of
+# that; the released binaries get the full treatment below.
+[profile.release]
+lto = "thin"
+
+# What the release workflow ships. Only CI pays for it. Packagers that build
+# from source should pass `--profile release-lto` too.
+[profile.release-lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 # crossterm 0.29.0 has no VT input on Windows, so bracketed paste never decodes and a
 # multiline paste submits at the first newline (#336). Pinned to the head of

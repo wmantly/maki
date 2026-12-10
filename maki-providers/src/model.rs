@@ -16,11 +16,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tracing::debug;
 
+use crate::ThinkingConfig;
 use crate::model_registry;
 use crate::providers::catalog::{self, CatalogMeta};
 use crate::providers::{anthropic, custom, plugin};
 use crate::spec::{ProviderRegistry, ProviderSpec};
-use crate::types::{EffortDialect, FALLBACK_MAX_THINKING_BUDGET, dialect};
+use crate::types::{
+    EffortDialect, FALLBACK_MAX_THINKING_BUDGET, ThinkingFallback, dialect, thinks_by_default,
+};
 pub use maki_config::providers::ModelTier;
 use maki_config::providers::{
     ProviderDef, ProvidersConfig, ThinkingFields, base_url_override, builtin_provider,
@@ -28,6 +31,12 @@ use maki_config::providers::{
 use url::Url;
 
 const PER_MILLION: f64 = 1_000_000.0;
+pub const FACT_SOURCE_CONFIG: &str = "config";
+pub const FACT_SOURCE_DISCOVERY: &str = "discovery";
+pub const FACT_SOURCE_TABLE: &str = "table";
+pub const FACT_SOURCE_LIKE: &str = "like";
+pub const FACT_SOURCE_CATALOG: &str = "catalog";
+pub const FACT_SOURCE_DEFAULT: &str = "default";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
@@ -93,18 +102,19 @@ pub struct ModelInfo {
     /// bodies of a discovery run are what pin it.
     #[serde(default, skip_serializing)]
     pub extra: Option<Value>,
-    /// What the model says about effort, narrowing its declared dialect (see
+    /// What the model says about effort, refining its declared dialect (see
     /// [`ModelEffort::refine`]). Never serialized, for the reason
     /// [`Self::extra`] is not.
     #[serde(default, skip_serializing)]
     pub effort: Option<ModelEffort>,
 }
 
-/// A listed model's own effort levels and off switch. The codec folds them
-/// into the declared dialect first, so the effort snaps once, against the
-/// result. Decoding goes through [`Self::known_levels`], the one place a level
-/// maki has no name for is dropped.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+/// Effort levels and off switch, declared under `openai.thinking` or listed by
+/// discovery. The codec folds them into the declared dialect first, so the
+/// effort snaps once, against the result. Decoding goes through
+/// [`Self::known_levels`], the one place a level maki has no name for is
+/// dropped.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEffort {
     /// Ascending. Empty inherits the declared levels, since a model that
@@ -122,6 +132,7 @@ impl ModelEffort {
     /// declaration's: a model lists levels, not a default.
     pub fn refine<'a>(&'a self, declared: &EffortDialect<'a>) -> EffortDialect<'a> {
         EffortDialect {
+            name: None,
             supported: match self.supported.as_slice() {
                 [] => declared.supported,
                 listed => listed,
@@ -136,7 +147,7 @@ impl ModelEffort {
     }
 
     /// What [`Self::supported`] keeps of the names a provider listed.
-    fn known_levels(listed: &[Value]) -> Vec<Effort> {
+    pub(crate) fn known_levels(listed: &[Value]) -> Vec<Effort> {
         let mut efforts: Vec<Effort> = listed
             .iter()
             .filter_map(|raw| {
@@ -281,9 +292,60 @@ pub struct ModelEntry {
     /// The model its tier resolves to when nothing else picked one.
     #[serde(default)]
     pub default: bool,
+    /// `<slug>/<model>` this row is a copy of, see [`ModelEntry::inherit_like`].
+    #[serde(default)]
+    pub like: Option<String>,
+}
+
+/// What `like` lends: how a model behaves, which holds wherever it is served.
+/// Limits, price and thinking describe one deployment and the wire it speaks,
+/// so they stay with the row that borrows.
+#[derive(Debug)]
+pub(crate) struct Capabilities {
+    pub(crate) family: ModelFamily,
+    pub(crate) supports_vision: Option<bool>,
+    pub(crate) supports_tool_examples: Option<bool>,
+}
+
+impl Capabilities {
+    /// The row `spec` uses for `model_id`, without following that row's own
+    /// `like`, so no chain of them can loop.
+    pub(crate) fn of(spec: &ProviderSpec, model_id: &str) -> Option<Self> {
+        let entry = lookup_entry(spec.models(), model_id)?;
+        Some(Self {
+            family: entry.family.unwrap_or(spec.family),
+            supports_vision: entry.supports_vision,
+            supports_tool_examples: entry.supports_tool_examples,
+        })
+    }
+
+    /// `target` is `<slug>/<model>` on any provider [`ProviderRegistry::get`]
+    /// knows.
+    pub(crate) fn like(target: &str) -> Option<Self> {
+        let (slug, model_id) = target.split_once('/')?;
+        Self::of(ProviderRegistry::get(slug)?, model_id)
+    }
 }
 
 impl ModelEntry {
+    /// Fills the capabilities this row leaves out from the row its `like`
+    /// names. False when `like` names no row Maki knows.
+    pub(crate) fn inherit_like(&mut self) -> bool {
+        let Some(target) = &self.like else {
+            return true;
+        };
+        let Some(borrowed) = Capabilities::like(target) else {
+            return false;
+        };
+        self.family = self.family.or(Some(borrowed.family));
+        self.supports_vision = self.supports_vision.or(borrowed.supports_vision);
+        self.supports_tool_examples = self
+            .supports_tool_examples
+            .or(borrowed.supports_tool_examples);
+        true
+    }
+
+    #[cfg(test)]
     pub(crate) fn canonical_id(&self) -> Option<&str> {
         self.prefixes.first().map(String::as_str)
     }
@@ -311,6 +373,7 @@ impl ModelEntry {
             turn_output_tokens: None,
             context_window: self.context_window.unwrap_or(base.fallback_context_window),
             thinking_fields: self.thinking_fields.clone().map(Box::new),
+            sources: FactSources::default(),
         }
     }
 }
@@ -345,8 +408,8 @@ fn is_snapshot_suffix(suffix: &str) -> bool {
 
 /// Whether a curated row names *this* model rather than merely sharing a prefix
 /// with it. [`lookup_entry`] matches by prefix so dated snapshots resolve to
-/// their base row, which also means `glm-5` answers for `glm-5.4`, a model it
-/// has never been checked against.
+/// their base row, which also means an uncurated `glm-5.5` rides whichever
+/// `glm-` row the provider tabulated as its fallback.
 fn names_exactly(entry: &ModelEntry, model_id: &str) -> bool {
     entry.prefixes.iter().any(|prefix| {
         model_id
@@ -360,6 +423,9 @@ fn names_exactly(entry: &ModelEntry, model_id: &str) -> bool {
 struct ModelSources<'a> {
     /// The curated row [`lookup_entry`] reached, exact or not.
     entry: Option<&'a ModelEntry>,
+    /// What the row named by `entry`'s `like` lends, for whatever `entry`
+    /// leaves out.
+    like: Option<Capabilities>,
     /// `entry` names this id. Such a row was checked against the provider's own
     /// pricing page, so nothing outranks it but live discovery. A row reached
     /// by prefix is still the right family and a usable guess at the rest, but
@@ -377,8 +443,15 @@ impl<'a> ModelSources<'a> {
         let catalog_slug = plugin::base_spec(spec.slug).map_or(spec.slug, |base| base.slug);
         Self {
             entry,
+            like: entry
+                .and_then(|entry| entry.like.as_deref())
+                .and_then(Capabilities::like),
             exact,
-            catalog: (!exact)
+            // An exact row is the authority on what it states, but one that
+            // omits pricing hands that field to the catalog, so a model the
+            // provider has not priced yet still picks up the rate the day
+            // models.dev lists it.
+            catalog: ((!exact) || entry.is_some_and(|e| e.pricing.is_none()))
                 .then(|| catalog::model_meta_if_available(catalog_slug, model_id))
                 .flatten(),
         }
@@ -390,12 +463,13 @@ impl<'a> ModelSources<'a> {
         &self,
         from_entry: impl Fn(&ModelEntry) -> Option<T>,
         from_catalog: impl Fn(&CatalogMeta) -> Option<T>,
-    ) -> Option<T> {
+    ) -> Option<(T, FactSource)> {
+        let from_table = |entry: &ModelEntry| Some((from_entry(entry)?, FactSource::Table));
         self.entry
             .filter(|_| self.exact)
-            .and_then(&from_entry)
-            .or_else(|| self.catalog.as_ref().and_then(from_catalog))
-            .or_else(|| self.entry.and_then(&from_entry))
+            .and_then(from_table)
+            .or_else(|| Some((from_catalog(self.catalog.as_ref()?)?, FactSource::Catalog)))
+            .or_else(|| self.entry.and_then(from_table))
     }
 }
 
@@ -453,14 +527,14 @@ fn deferral_endpoint(
 }
 
 /// The thinking keys a `providers.toml` entry may lend a builtin local model
-/// (see [`maki_config::providers::overlays_local_thinking`]). Everything else
-/// about those slugs stays compiled in, so this reads no base URLs and no
-/// keys, and leaves auth wiring alone.
+/// (see [`maki_config::providers::is_local_endpoint`]). Base URL and protocol
+/// are read by `LocalEndpoint` itself, so this reads only the thinking keys
+/// and leaves auth wiring alone.
 fn local_thinking_overlay(
     slug: &str,
     model_id: &str,
 ) -> (Option<ThinkingSupport>, Option<Box<ThinkingFields>>) {
-    if !maki_config::providers::overlays_local_thinking(slug) {
+    if !maki_config::providers::is_local_endpoint(slug) {
         return (None, None);
     }
     let config = maki_config::providers::ProvidersConfig::load();
@@ -515,6 +589,55 @@ pub struct ThinkingOption {
     /// Absent on rows that are not a token budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u32>,
+    /// The row this one goes out as. A level the model does not take is
+    /// sent as its nearest neighbour, and the picker shows which.
+    pub sends: &'static str,
+}
+
+/// Where a resolved fact came from. [`FactSource::as_str`] is what
+/// `maki.model.info` reports, one of the `FACT_SOURCE_*` strings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FactSource {
+    /// `providers.toml`: a model row or an Aperture override.
+    Config,
+    /// The provider's live model list, Aperture's published limits included.
+    Discovery,
+    /// A curated or plugin row for this model, or the upstream row an Aperture
+    /// id names.
+    Table,
+    /// The row a `like` names.
+    Like,
+    /// models.dev.
+    Catalog,
+    /// Nothing described this model, so a provider or family default applies.
+    #[default]
+    Default,
+}
+
+impl FactSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => FACT_SOURCE_CONFIG,
+            Self::Discovery => FACT_SOURCE_DISCOVERY,
+            Self::Table => FACT_SOURCE_TABLE,
+            Self::Like => FACT_SOURCE_LIKE,
+            Self::Catalog => FACT_SOURCE_CATALOG,
+            Self::Default => FACT_SOURCE_DEFAULT,
+        }
+    }
+}
+
+/// Recorded wherever a fact is decided, so an explanation reads the same
+/// decision the request uses.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FactSources {
+    pub context_window: FactSource,
+    pub max_output_tokens: FactSource,
+    pub pricing: FactSource,
+    /// Who set [`Model::thinking_override`]. Read only while it is set.
+    pub thinking: FactSource,
+    /// Who set [`Model::supports_vision_override`]. Read only while it is set.
+    pub vision: FactSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,9 +682,21 @@ pub struct Model {
     pub turn_output_tokens: Option<u32>,
     pub context_window: u32,
     pub thinking_fields: Option<Box<ThinkingFields>>,
+    pub sources: FactSources,
 }
 
 impl Model {
+    /// Authored fields only describe picker choices when the selected request
+    /// path consumes them. Native bases may select different endpoint formats.
+    pub(crate) fn effective_thinking_fields(&self) -> Option<(&ThinkingFields, ThinkingFallback)> {
+        let fields = self.thinking_fields.as_deref()?;
+        let fallback = ProviderRegistry::get(&self.provider)
+            .map_or(Some(ThinkingFallback::None), |spec| {
+                (spec.thinking_fields_fallback)(self)
+            })?;
+        Some((fields, fallback))
+    }
+
     /// Rates and limits come from the most specific source that names this
     /// model: live discovery, then [`ModelSources`], then provider defaults.
     /// Family and tier are about which dialect a model speaks and what role it
@@ -576,27 +711,44 @@ impl Model {
         let discovered = model_registry::discovered(base.slug, model_id);
         let discovered = discovered.as_ref();
         let tier = model_registry::tier_for(&spec, base.slug, entry.map(|e| e.tier));
-        let family = entry.and_then(|entry| entry.family).unwrap_or(base.family);
+        let like = sources.like.as_ref();
+        let family = entry
+            .and_then(|entry| entry.family)
+            .or(like.map(|like| like.family))
+            .unwrap_or(base.family);
         let discovered_pricing = discovered.and_then(|info| info.pricing.as_ref());
-        let pricing = discovered_pricing
-            .cloned()
+        let (pricing, pricing_source) = discovered_pricing
+            .map(|pricing| (pricing.clone(), FactSource::Discovery))
             .or_else(|| sources.pick(|entry| entry.pricing.clone(), |meta| meta.pricing.clone()))
             .unwrap_or_default();
-        let max_output_tokens = discovered
+        let (max_output_tokens, max_output_source) = discovered
             .and_then(|info| info.max_output_tokens)
+            .map(|tokens| (tokens, FactSource::Discovery))
             .or_else(|| sources.pick(|entry| entry.max_output_tokens, |meta| meta.output))
-            .or(base.fallback_max_output);
-        let context_window = discovered
+            .map_or(
+                (base.fallback_max_output, FactSource::Default),
+                |(tokens, source)| (Some(tokens), source),
+            );
+        let (context_window, context_source) = discovered
             .and_then(|info| info.context_window)
-            .or_else(|| anthropic::shared::long_context_window(model_id))
+            .map(|tokens| (tokens, FactSource::Discovery))
+            .or_else(|| {
+                anthropic::shared::long_context_window(model_id)
+                    .map(|tokens| (tokens, FactSource::Default))
+            })
             .or_else(|| sources.pick(|entry| entry.context_window, |meta| meta.context))
-            .unwrap_or(base.fallback_context_window);
+            .unwrap_or((base.fallback_context_window, FactSource::Default));
         let (overlay_thinking, overlay_fields) = local_thinking_overlay(slug, model_id);
         // Curated files never set these, only a plugin's rows do.
-        let thinking_override = overlay_thinking.or_else(|| {
-            entry
-                .and_then(|e| ThinkingSupport::from_flags(e.supports_thinking, e.requires_thinking))
-        });
+        let (thinking_override, thinking_source) = match overlay_thinking {
+            Some(thinking) => (Some(thinking), FactSource::Config),
+            None => (
+                entry.and_then(|e| {
+                    ThinkingSupport::from_flags(e.supports_thinking, e.requires_thinking)
+                }),
+                FactSource::Table,
+            ),
+        };
         let thinking_fields =
             overlay_fields.or_else(|| entry.and_then(|e| e.thinking_fields.clone().map(Box::new)));
         Self {
@@ -604,7 +756,9 @@ impl Model {
             provider: Arc::from(slug),
             tier,
             family,
-            supports_tool_examples_override: entry.and_then(|e| e.supports_tool_examples),
+            supports_tool_examples_override: entry
+                .and_then(|e| e.supports_tool_examples)
+                .or_else(|| like.and_then(|like| like.supports_tool_examples)),
             thinking_override,
             supports_vision_override: None,
             supports_fast_override: None,
@@ -615,6 +769,13 @@ impl Model {
             turn_output_tokens: None,
             context_window,
             thinking_fields,
+            sources: FactSources {
+                context_window: context_source,
+                max_output_tokens: max_output_source,
+                pricing: pricing_source,
+                thinking: thinking_source,
+                vision: FactSource::Default,
+            },
         }
     }
 
@@ -625,6 +786,11 @@ impl Model {
     /// catalog lookup.
     fn from_catalog(slug: &str, model_id: &str, meta: CatalogMeta) -> Self {
         let (context_window, max_output_tokens) = (meta.context_window(), meta.max_output());
+        let pricing_source = if meta.pricing.is_some() {
+            FactSource::Catalog
+        } else {
+            FactSource::Default
+        };
         Self {
             id: model_id.to_string(),
             provider: Arc::from(slug),
@@ -641,48 +807,110 @@ impl Model {
             turn_output_tokens: None,
             context_window,
             thinking_fields: None,
+            sources: FactSources {
+                context_window: FactSource::Catalog,
+                max_output_tokens: FactSource::Catalog,
+                pricing: pricing_source,
+                thinking: FactSource::Catalog,
+                vision: FactSource::Catalog,
+            },
         }
     }
 
     pub fn supports_thinking(&self) -> bool {
+        self.thinking_with_source().0
+    }
+
+    /// [`Self::supports_thinking`], and what decided it.
+    pub fn thinking_with_source(&self) -> (bool, FactSource) {
         if let Some(thinking) = self.thinking_override {
-            return thinking != ThinkingSupport::No;
+            return (thinking != ThinkingSupport::No, self.sources.thinking);
         }
         // Discovery keys `known_models` by the builtin slug; resolve dynamic
         // and custom slugs through their base spec before looking up.
         let Some(spec) = ProviderRegistry::for_slug(&self.provider) else {
-            return false;
+            return (false, FactSource::Default);
         };
         model_registry::discovered(spec.slug, &self.id)
             .and_then(|d| d.supports_thinking)
+            .map(|thinking| (thinking, FactSource::Discovery))
             .or_else(|| {
-                ModelSources::resolve(spec, &self.id)
+                let thinking = ModelSources::resolve(spec, &self.id)
                     .catalog?
-                    .supports_thinking
+                    .supports_thinking?;
+                Some((thinking, FactSource::Catalog))
             })
-            .unwrap_or(spec.supports_thinking)
+            .unwrap_or((spec.supports_thinking, FactSource::Default))
     }
 
+    /// A model that spells its own `off` keeps it: the id rule only covers an
+    /// `off` that would go out as nothing.
     pub fn requires_thinking(&self) -> bool {
         self.thinking_override == Some(ThinkingSupport::Required)
+            || (thinks_by_default(&self.id)
+                && self
+                    .effective_thinking_fields()
+                    .is_none_or(|(fields, _)| fields.off.is_none()))
+    }
+
+    /// Discovery files its rows under the builtin slug, so a slug that
+    /// borrows a native row still finds them.
+    pub(crate) fn discovered_effort(&self) -> Option<ModelEffort> {
+        let spec = ProviderRegistry::for_slug(&self.provider)?;
+        model_registry::discovered(spec.slug, &self.id)?.effort
+    }
+
+    /// The level `adaptive` is sent as for this model, or `None` where the
+    /// API picks the depth itself. Such a level is all `adaptive` is here, so
+    /// the ladder leaves the row out.
+    pub fn adaptive_effort(&self) -> Option<Effort> {
+        self.thinking_sent(ThinkingConfig::Adaptive).level()
+    }
+
+    /// What the request carries for `choice`. Every provider answers on its
+    /// spec row. A `providers.toml` slug borrows a native row for its
+    /// protocol but not its dialect, so its codec sends the choice as it is.
+    /// An id only models.dev knows goes by the wire it is served on.
+    pub(crate) fn thinking_sent(&self, choice: ThinkingConfig) -> ThinkingConfig {
+        match ProviderRegistry::get(&self.provider) {
+            Some(spec) => (spec.sends_thinking)(self, choice),
+            None if custom::is_declared(&self.provider) => choice,
+            None => catalog::sends_if_available(&self.provider, choice),
+        }
     }
 
     /// Vision support, most specific first: per-model override, discovery,
-    /// [`ModelSources`], the family default.
+    /// [`ModelSources`], the family default. Checked here under the model's own
+    /// slug too, since a custom slug can be discovered after its `Model` is built.
     pub fn supports_vision(&self) -> bool {
+        self.vision_with_source().0
+    }
+
+    /// [`Self::supports_vision`], and what decided it.
+    pub fn vision_with_source(&self) -> (bool, FactSource) {
         if let Some(vision) = self.supports_vision_override {
-            return vision;
+            return (vision, self.sources.vision);
+        }
+        let discovered = |slug: &str| {
+            model_registry::discovered(slug, &self.id)
+                .and_then(|d| d.supports_vision)
+                .map(|vision| (vision, FactSource::Discovery))
+        };
+        let family_default = (self.family.supports_vision(), FactSource::Default);
+        if let Some(found) = discovered(&self.provider) {
+            return found;
         }
         let Some(spec) = ProviderRegistry::for_slug(&self.provider) else {
-            return self.family.supports_vision();
+            return family_default;
         };
-        model_registry::discovered(spec.slug, &self.id)
-            .and_then(|d| d.supports_vision)
+        discovered(spec.slug)
             .or_else(|| {
-                ModelSources::resolve(spec, &self.id)
+                let sources = ModelSources::resolve(spec, &self.id);
+                sources
                     .pick(|entry| entry.supports_vision, |meta| meta.supports_vision)
+                    .or_else(|| Some((sources.like.as_ref()?.supports_vision?, FactSource::Like)))
             })
-            .unwrap_or_else(|| self.family.supports_vision())
+            .unwrap_or(family_default)
     }
 
     pub fn supports_tool_examples(&self) -> bool {
@@ -719,26 +947,48 @@ impl Model {
             .map(|n| (n / 2).max(MIN_THINKING_BUDGET))
     }
 
-    /// Every thinking value this model accepts, cheapest first, with the budget
-    /// each effort level resolves to here. Empty exactly when the model has no
-    /// thinking support, so an empty list is the one check a caller needs
-    /// before offering the ladder.
+    /// Named thinking choices, cheapest first. Explicit wire-level names take
+    /// precedence over the generic budget ladder and carry no invented token
+    /// counts. Empty exactly when the model has no thinking support. A level
+    /// the model does not take stays listed, because the session keeps it as
+    /// a ceiling for subagents, which may run on a model that does take it.
     pub fn thinking_options(&self) -> Vec<ThinkingOption> {
         if !self.supports_thinking() {
             return Vec::new();
         }
+        let declared = self
+            .effective_thinking_fields()
+            .map(|(fields, _)| fields)
+            .filter(|fields| !fields.levels.is_empty() || fields.adaptive.is_some());
         let max = self
             .max_thinking_budget()
             .unwrap_or(FALLBACK_MAX_THINKING_BUDGET);
         (!self.requires_thinking())
             .then_some(THINKING_OFF)
             .into_iter()
-            .chain([THINKING_ADAPTIVE])
-            .map(|name| ThinkingOption { name, tokens: None })
-            .chain(Effort::ALL.map(|level| ThinkingOption {
-                name: level.as_str(),
-                tokens: Some(level.budget(max)),
-            }))
+            .chain(
+                (ThinkingConfig::Adaptive.shown(self) == ThinkingConfig::Adaptive)
+                    .then_some(THINKING_ADAPTIVE),
+            )
+            .map(|name| ThinkingOption {
+                name,
+                tokens: None,
+                sends: name,
+            })
+            .chain(
+                Effort::ALL
+                    .into_iter()
+                    .filter(|level| declared.is_none_or(|fields| fields.levels.contains_key(level)))
+                    .map(|level| ThinkingOption {
+                        name: level.as_str(),
+                        tokens: declared.is_none().then(|| level.budget(max)),
+                        sends: ThinkingConfig::Effort(level)
+                            .shown(self)
+                            .level()
+                            .unwrap_or(level)
+                            .as_str(),
+                    }),
+            )
             .collect()
     }
 
@@ -872,6 +1122,9 @@ impl Model {
         ProviderRegistry::for_slug(&self.provider).map_or("Unknown", |m| m.display_name)
     }
 
+    /// The model for a tier within given provider. This function only picks a
+    /// model within the given provider. Use `resolve_tier()` when needed to
+    /// resolve a model tier to model spec from any provider.
     pub fn from_tier(slug: &str, tier: ModelTier) -> Result<Self, ModelError> {
         if let Some(spec) = model_registry::spec_for_tier(slug, tier) {
             return Self::from_spec(&spec);
@@ -929,11 +1182,14 @@ impl Model {
         Err(ModelError::UnsupportedProvider(slug.to_string()))
     }
 
-    pub fn from_spec_with_policy(spec: &str, policy: &ModelPolicy) -> Result<Self, ModelError> {
+    pub async fn from_spec_with_policy(
+        spec: &str,
+        policy: &ModelPolicy,
+    ) -> Result<Self, ModelError> {
         if !policy.allows(spec) {
             return Err(ModelError::NotAllowed(spec.to_string()));
         }
-        Self::from_spec(spec)
+        Self::from_spec_or_warm_catalog(spec).await
     }
 
     pub fn from_spec(spec: &str) -> Result<Self, ModelError> {
@@ -956,6 +1212,19 @@ impl Model {
         }
 
         Err(ModelError::UnsupportedProvider(slug.to_string()))
+    }
+
+    /// An unknown slug may just mean the models.dev catalog has not been loaded
+    /// yet, so retry once with a warm catalog. This waits for the fetch, which
+    /// is why `from_spec` itself stays non-blocking: the UI draws with it.
+    pub async fn from_spec_or_warm_catalog(spec: &str) -> Result<Self, ModelError> {
+        match Self::from_spec(spec) {
+            Err(ModelError::UnsupportedProvider(_)) => {
+                catalog::warm_catalog().await;
+                Self::from_spec(spec)
+            }
+            result => result,
+        }
     }
 
     /// Free public models surfaced through the OpenCode provider (Zen/Go),
@@ -1005,14 +1274,16 @@ impl Model {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     /// Non-cached input tokens. Total input = `input + cache_read + cache_creation`.
+    /// u64 because a session accumulates these for its whole life; a u32
+    /// running total saturates around 4.3 billion tokens.
     #[serde(rename = "input_tokens")]
-    pub input: u32,
+    pub input: u64,
     #[serde(rename = "output_tokens")]
-    pub output: u32,
+    pub output: u64,
     #[serde(rename = "cache_creation_input_tokens")]
-    pub cache_creation: u32,
+    pub cache_creation: u64,
     #[serde(rename = "cache_read_input_tokens")]
-    pub cache_read: u32,
+    pub cache_read: u64,
     /// What this one response cost, straight from the provider, when it bothers
     /// to say (OpenRouter's `usage.cost`). Worth preferring on a router, where
     /// our table prices the model we asked for and the router bills for
@@ -1064,13 +1335,13 @@ impl TokenUsage {
         }
     }
 
-    pub fn total_input(&self) -> u32 {
+    pub fn total_input(&self) -> u64 {
         self.input
             .saturating_add(self.cache_read)
             .saturating_add(self.cache_creation)
     }
 
-    pub fn context_tokens(&self) -> u32 {
+    pub fn context_tokens(&self) -> u64 {
         self.total_input().saturating_add(self.output)
     }
 
@@ -1130,10 +1401,12 @@ impl AddAssign for TokenUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ThinkingConfig;
-    use crate::test_support::register_bundled;
+    use crate::test_support::{isolated_home, register_bundled};
     use serde_json::json;
     use test_case::test_case;
+
+    const NATIVE_LADDER: [&str; 5] = ["off", "adaptive", "low", "medium", "xhigh"];
+    const TOGGLE_LADDER: [&str; 2] = ["off", "adaptive"];
 
     fn policy(allowed: &[&str], excluded: &[&str]) -> ModelPolicy {
         ModelPolicy::new(
@@ -1167,7 +1440,7 @@ mod tests {
     const UNPRICED_SCHEDULED_SPEC: &str = "scheduled-plugin/my-custom-model";
     const SCHEDULED_HOST: &str = "scheduled.example";
     const SURCHARGE: f64 = 2.0;
-    const MILLION: u32 = 1_000_000;
+    const MILLION: u64 = 1_000_000;
     const INPUT_ONLY: TokenUsage = TokenUsage {
         input: MILLION,
         output: 0,
@@ -1277,13 +1550,13 @@ mod tests {
     #[test_case(1_000, "1.0k"      ; "thousand")]
     #[test_case(999_999, "1000.0k" ; "just_under_million")]
     #[test_case(1_000_000, "1.0m"  ; "million")]
-    fn format_tokens_display(tokens: u32, expected: &str) {
+    fn format_tokens_display(tokens: u64, expected: &str) {
         assert_eq!(format_tokens(tokens), expected);
     }
 
     #[test_case(TokenUsage { input: 12_000, output: 456, cache_creation: 200, cache_read: 100, cost: None }, None, "12.3k↑ 456↓" ; "without_cost")]
     #[test_case(TokenUsage { input: 1_000_000, output: 100_000, cache_creation: 200_000, cache_read: 500_000, cost: None }, Some(5.4), "1.7m↑ 100.0k↓ $5.400" ; "with_cost")]
-    #[test_case(TokenUsage { input: u32::MAX, output: 1, cache_creation: 1, cache_read: 1, cost: None }, None, "4295.0m↑ 1↓" ; "input_saturates")]
+    #[test_case(TokenUsage { input: u64::from(u32::MAX) + 1, output: 1, cache_creation: 1, cache_read: 1, cost: None }, None, "4295.0m↑ 1↓" ; "past_u32_max")]
     fn usage_formatting(usage: TokenUsage, cost: Option<f64>, expected: &str) {
         assert_eq!(usage.format(cost), expected);
     }
@@ -1311,12 +1584,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn from_spec_with_policy_rejects_disallowed_exact_spec() {
+    #[tokio::test]
+    async fn from_spec_with_policy_rejects_disallowed_exact_spec() {
         let policy = policy(&["anthropic/*"], &[]);
         let spec = "openai/gpt-5.6-sol";
 
-        let error = Model::from_spec_with_policy(spec, &policy).unwrap_err();
+        let error = Model::from_spec_with_policy(spec, &policy)
+            .await
+            .unwrap_err();
 
         assert!(matches!(error, ModelError::NotAllowed(disallowed) if disallowed == spec));
     }
@@ -1346,11 +1621,13 @@ mod tests {
         assert_eq!(model.output_tokens(), expected);
     }
 
-    #[test]
-    fn from_spec_with_policy_resolves_allowed_exact_spec() {
+    #[tokio::test]
+    async fn from_spec_with_policy_resolves_allowed_exact_spec() {
         let policy = policy(&["openai/gpt-5.6-sol"], &[]);
 
-        let model = Model::from_spec_with_policy("openai/gpt-5.6-sol", &policy).unwrap();
+        let model = Model::from_spec_with_policy("openai/gpt-5.6-sol", &policy)
+            .await
+            .unwrap();
 
         assert_eq!(model.spec(), "openai/gpt-5.6-sol");
     }
@@ -1448,6 +1725,20 @@ mod tests {
         };
         assert_eq!(total.input, COUNTERS.input * 2);
         assert_eq!(total.cost, None);
+    }
+
+    #[test]
+    fn running_total_past_u32_max_keeps_counting() {
+        let mut total = TokenUsage {
+            input: u32::MAX as u64,
+            ..Default::default()
+        };
+        total += TokenUsage {
+            input: 1_000,
+            ..Default::default()
+        };
+        assert_eq!(total.input, u32::MAX as u64 + 1_000);
+        assert_eq!(format_tokens(total.input), "4295.0m");
     }
 
     #[test]
@@ -1670,6 +1961,7 @@ mod tests {
     #[test_case("anthropic/claude-3-5-haiku-20241022", false ; "model_missing_from_the_table")]
     #[test_case("openai/gpt-5", false ; "endpoint_without_support")]
     fn deferred_tools_need_the_endpoint_and_the_model(spec: &str, expected: bool) {
+        let _home = isolated_home();
         assert_eq!(
             Model::from_spec(spec).unwrap().supports_deferred_tools(),
             expected
@@ -1762,6 +2054,26 @@ mod tests {
     }
 
     #[test]
+    fn discovered_thinking_flows_into_ollama_model() {
+        use crate::model::ModelInfo;
+
+        model_registry::set_known_models(
+            "ollama",
+            vec![
+                ModelInfo {
+                    supports_thinking: Some(true),
+                    ..ModelInfo::id_only("test-thinker".into())
+                },
+                ModelInfo::id_only("test-thinkless".into()),
+            ],
+        );
+
+        let thinking = |id| Model::from_spec(id).unwrap().supports_thinking();
+        assert!(thinking("ollama/test-thinker"));
+        assert!(!thinking("ollama/test-thinkless"));
+    }
+
+    #[test]
     fn discovered_context_window_flows_into_from_base_for_unknown_model() {
         use crate::model::ModelInfo;
 
@@ -1847,7 +2159,7 @@ mod tests {
         let model = Model::from_spec(SCHEDULED_SPEC).unwrap();
 
         let list = model.list_cost(&INPUT_ONLY, false).unwrap();
-        let table_price = f64::from(INPUT_ONLY.input) * model.pricing.input / PER_MILLION;
+        let table_price = INPUT_ONLY.input as f64 * model.pricing.input / PER_MILLION;
         assert!(
             (list - table_price).abs() < EPSILON,
             "list_cost {list} must be the table price {table_price}, surcharge free"
@@ -1921,9 +2233,35 @@ mod tests {
             discovered_free: false,
             max_output_tokens,
             turn_output_tokens: None,
+            sources: FactSources::default(),
             context_window: 200_000,
             thinking_fields: None,
         }
+    }
+
+    #[test_case(None, Some(false), false ; "discovery_after_build_turns_vision_off")]
+    #[test_case(None, Some(true), true ; "discovery_after_build_keeps_vision_on")]
+    #[test_case(Some(true), Some(false), true ; "override_outranks_discovery")]
+    fn vision_follows_discovery_under_the_models_own_slug(
+        declared: Option<bool>,
+        discovered: Option<bool>,
+        expected: bool,
+    ) {
+        let slug = format!("vision-late-discovery-{declared:?}-{discovered:?}");
+        let model = Model {
+            provider: Arc::from(slug.as_str()),
+            family: ModelFamily::Gpt,
+            supports_vision_override: declared,
+            ..ladder_model(ThinkingSupport::Yes, Some(ROOMY_OUTPUT))
+        };
+        model_registry::set_known_models(
+            &slug,
+            vec![ModelInfo {
+                supports_vision: discovered,
+                ..ModelInfo::id_only(model.id.clone())
+            }],
+        );
+        assert_eq!(model.supports_vision(), expected);
     }
 
     /// The Lua picker draws its rows straight from this list, so the shape is
@@ -1936,6 +2274,167 @@ mod tests {
         let options = ladder_model(support, Some(ROOMY_OUTPUT)).thinking_options();
         let names: Vec<&str> = options.iter().map(|option| option.name).collect();
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn thinking_options_drop_off_where_the_model_thinks_by_default() {
+        let model = Model {
+            id: "claude-opus-5.5".into(),
+            ..ladder_model(ThinkingSupport::Yes, Some(ROOMY_OUTPUT))
+        };
+
+        let options = model.thinking_options();
+        let names: Vec<&str> = options.iter().map(|option| option.name).collect();
+        assert_eq!(names, &LADDER[1..]);
+    }
+
+    /// `adaptive` promises that the API picks the depth, so a provider that
+    /// sends one fixed level for it must not offer the row. A slug nothing
+    /// describes keeps it, since nobody said otherwise.
+    #[test_case("anthropic", true ; "api_with_an_adaptive_mode_offers_it")]
+    #[test_case("xai", false ; "fixed_level_drops_it")]
+    #[test_case("no-such-provider", true ; "undescribed_provider_offers_it")]
+    fn thinking_options_offer_adaptive_only_where_the_api_decides(provider: &str, offered: bool) {
+        let model = Model {
+            provider: Arc::from(provider),
+            ..ladder_model(ThinkingSupport::Yes, Some(ROOMY_OUTPUT))
+        };
+
+        let options = model.thinking_options();
+        let names: Vec<&str> = options.iter().map(|option| option.name).collect();
+        let expected: Vec<&str> = LADDER
+            .into_iter()
+            .filter(|name| offered || *name != THINKING_ADAPTIVE)
+            .collect();
+        assert_eq!(names, expected);
+    }
+
+    /// Each provider's own word on what it sends for `adaptive`, the levels
+    /// `effort_str` renders for the same models.
+    #[test_case("anthropic/claude-sonnet-4-5", None ; "anthropic_decides")]
+    #[test_case("google/gemini-2.5-pro", None ; "google_decides")]
+    #[test_case("llama-cpp/default", None ; "llama_cpp_decides")]
+    #[test_case("openai/gpt-5.6-terra", Some(Effort::Medium) ; "openai_sends_medium")]
+    #[test_case("ollama/qwen3", Some(Effort::Medium) ; "ollama_sends_medium")]
+    #[test_case("xai/grok-4.6", Some(Effort::High) ; "xai_sends_high")]
+    #[test_case("zai/glm-5.3", Some(Effort::High) ; "zai_sends_high")]
+    fn adaptive_effort_is_the_level_the_provider_sends(spec: &str, expected: Option<Effort>) {
+        assert_eq!(Model::from_spec(spec).unwrap().adaptive_effort(), expected);
+    }
+
+    #[test_case(ThinkingSupport::No, &[] ; "no_support_no_rows")]
+    #[test_case(ThinkingSupport::Yes, &NATIVE_LADDER ; "declared_names_only")]
+    #[test_case(ThinkingSupport::Required, &NATIVE_LADDER[1..] ; "required_thinking_drops_off")]
+    fn thinking_options_use_declared_levels(support: ThinkingSupport, expected: &[&str]) {
+        let mut model = ladder_model(support, Some(ROOMY_OUTPUT));
+        model.provider = Arc::from("llama-cpp");
+        model.thinking_fields = Some(Box::new(
+            serde_json::from_value(json!({
+                "off": {"reasoning_effort": "none"},
+                "adaptive": {"reasoning_effort": "medium"},
+                "low": {"reasoning_effort": "low"},
+                "medium": {"reasoning_effort": "medium"},
+                "xhigh": {"reasoning_effort": "xhigh"},
+            }))
+            .unwrap(),
+        ));
+
+        let options = model.thinking_options();
+        let names: Vec<&str> = options.iter().map(|option| option.name).collect();
+        assert_eq!(names, expected);
+        assert!(options.iter().all(|option| option.tokens.is_none()));
+    }
+
+    #[test]
+    fn thinking_options_name_the_row_each_level_sends() {
+        model_registry::set_known_models(
+            "ollama",
+            vec![ModelInfo {
+                supports_thinking: Some(true),
+                effort: Some(ModelEffort {
+                    supported: vec![Effort::Low, Effort::Medium],
+                    send_off: Some(true),
+                }),
+                ..ModelInfo::id_only("two-levels".into())
+            }],
+        );
+        let options = Model::from_spec("ollama/two-levels")
+            .unwrap()
+            .thinking_options();
+        let rows: Vec<(&str, &str)> = options.iter().map(|o| (o.name, o.sends)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("off", "off"),
+                ("minimal", "low"),
+                ("low", "low"),
+                ("medium", "medium"),
+                ("high", "medium"),
+                ("xhigh", "medium"),
+                ("max", "medium"),
+            ]
+        );
+    }
+
+    /// The badge follows a provider's fixed dialect too, not only discovery.
+    #[test_case("zai/glm-5.3", Effort::Low, Effort::High ; "below_the_lowest_takes_the_lowest")]
+    #[test_case("zai/glm-5.3", Effort::Max, Effort::XHigh ; "above_the_top_takes_the_top")]
+    #[test_case("anthropic/claude-sonnet-4-5", Effort::Low, Effort::Low ; "an_api_that_takes_it_keeps_it")]
+    fn shown_is_the_level_the_provider_sends(spec: &str, picked: Effort, sent: Effort) {
+        let model = Model::from_spec(spec).unwrap();
+        assert_eq!(
+            ThinkingConfig::Effort(picked).shown(&model),
+            ThinkingConfig::Effort(sent)
+        );
+    }
+
+    #[test_case(json!({}) ; "empty_fields")]
+    #[test_case(json!({"off": {"enable_thinking": false}}) ; "off_only_fields")]
+    fn thinking_options_without_declared_levels_keep_budget_fallback(fields: Value) {
+        let mut model = ladder_model(ThinkingSupport::Yes, Some(ROOMY_OUTPUT));
+        model.provider = Arc::from("llama-cpp");
+        let expected = model.thinking_options();
+        model.thinking_fields = Some(Box::new(serde_json::from_value(fields).unwrap()));
+        assert_eq!(model.thinking_options(), expected);
+    }
+
+    #[test_case(ThinkingSupport::No, &[] ; "unsupported")]
+    #[test_case(ThinkingSupport::Yes, &TOGGLE_LADDER ; "toggle_modes_only")]
+    #[test_case(ThinkingSupport::Required, &TOGGLE_LADDER[1..] ; "required_toggle_omits_off")]
+    fn thinking_options_for_toggle_fields_have_no_effort_budgets(
+        support: ThinkingSupport,
+        expected: &[&str],
+    ) {
+        let mut model = ladder_model(support, Some(ROOMY_OUTPUT));
+        model.provider = Arc::from("llama-cpp");
+        model.thinking_fields = Some(Box::new(
+            serde_json::from_value(json!({
+                "off": {"enable_thinking": false},
+                "adaptive": {"enable_thinking": true}
+            }))
+            .unwrap(),
+        ));
+
+        let options = model.thinking_options();
+        let names: Vec<&str> = options.iter().map(|option| option.name).collect();
+        assert_eq!(names, expected);
+        assert!(options.iter().all(|option| option.tokens.is_none()));
+    }
+
+    #[test_case(json!({"high": {"reasoning_effort": "high"}}), "high" ; "fallback_level_not_declared")]
+    #[test_case(json!({"medium": {"reasoning_effort": "xhigh"}}), "medium" ; "matching_name_has_a_different_fragment")]
+    fn partial_thinking_fields_keep_adaptive_as_a_separate_choice(fields: Value, level: &str) {
+        let mut model = ladder_model(ThinkingSupport::Yes, Some(ROOMY_OUTPUT));
+        model.provider = Arc::from("ollama");
+        model.thinking_fields = Some(Box::new(serde_json::from_value(fields).unwrap()));
+
+        let options = model.thinking_options();
+        let names: Vec<&str> = options.iter().map(|option| option.name).collect();
+        assert_eq!(names, [THINKING_OFF, THINKING_ADAPTIVE, level]);
+        assert_eq!(
+            ThinkingConfig::Adaptive.shown(&model),
+            ThinkingConfig::Adaptive
+        );
     }
 
     /// The numbers are [`Effort::budget`]'s, so what this pins is which ceiling
