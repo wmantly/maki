@@ -19,23 +19,22 @@ use std::path::Path;
 use std::sync::Arc;
 
 use maki_providers::{Message, Model};
-use maki_storage::frame::{LiveFacts, PlanChange, PromptFacts, StoredFrame};
-use serde_json::Value;
+use maki_storage::frame::{FactsUpdate, LiveFacts, PlanChange, PromptFacts, StoredFrame};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use strum::IntoEnumIterator;
 
 use super::history::History;
 use super::instructions::build_system_prompt;
 use crate::mcp::{McpSession, ToolDeferral};
-use crate::prompt::{PLAN_PROMPT, PromptId, ResolvedSlots, Slot};
+use crate::prompt::{PromptId, ResolvedPrompts, Slot, SlotKind};
 use crate::template::Vars;
-use crate::tools::RequestTools;
+use crate::tools::{BoxFuture, RequestTools, ToolRegistry};
 
 const UPDATE_OPEN: &str = "<context-update>\nThis changed since the conversation started and replaces what the system prompt says about it.\n\n";
 const UPDATE_CLOSE: &str = "\n</context-update>";
 pub(crate) const PLAN_ENDED: &str = "Plan mode ended. You may edit files again.";
 const INSTRUCTIONS_GONE: &str = "No project instructions apply anymore.";
-const SUMMARY_PREFIX: &str = "Told the model: ";
 const FINGERPRINT_BYTES: usize = 16;
 pub(crate) const FRAME_REBUILT: &str =
     "The tools or the system prompt changed, so the prompt was rebuilt and its cache starts over.";
@@ -53,25 +52,32 @@ pub struct RunContext {
 }
 
 impl RunContext {
-    pub fn render(
+    pub(crate) fn render(
         vars: &Vars,
         instructions: &str,
-        slots: &ResolvedSlots,
+        slots: &ResolvedPrompts,
         model: &Model,
         tools: RequestTools,
     ) -> Self {
+        let slots = slots.for_tools(ToolRegistry::global(), tools.filter());
+        let system = build_system_prompt(vars, instructions, &slots, model);
         Self {
-            system: build_system_prompt(vars, instructions, slots, model),
+            system,
             tools,
             facts: Some(PromptFacts {
                 date: vars.apply("{date}").into_owned(),
                 cwd: vars.apply("{cwd}").into_owned(),
                 model: model.spec(),
-                instructions: instructions.to_owned(),
-                hints: hint_facts(slots),
+                instructions: if slots.renders_instructions(PromptId::System) {
+                    instructions.to_owned()
+                } else {
+                    String::new()
+                },
+                hints: hint_facts(&slots),
             }),
             authored: String::new(),
         }
+        .with_prompt_policy(&slots)
     }
 
     /// For a prompt the host wrote itself.
@@ -83,15 +89,85 @@ impl RunContext {
             facts: None,
         }
     }
+
+    pub fn with_prompt_policy(mut self, prompts: &ResolvedPrompts) -> Self {
+        let policy = prompts.policy_key();
+        if !policy.is_empty() {
+            self.authored = json!([self.authored, policy]).to_string();
+        }
+        self
+    }
+}
+
+/// The text from `--system-prompt` and `--append-system-prompt`. Every
+/// frontend builds its main agent's [`RunContext`] through here, because back
+/// when each built its own, all but one forgot the flags. Subagents never see it.
+#[derive(Clone, Default, Debug)]
+pub struct HostPrompt {
+    replace: Option<String>,
+    append: Option<String>,
+}
+
+impl HostPrompt {
+    /// Empty text counts as unset, because the claude-agent-sdk sends
+    /// `--system-prompt ""` when its caller gave none.
+    pub fn new(replace: Option<&str>, append: Option<&str>) -> Self {
+        let set = |text: Option<&str>| text.filter(|text| !text.is_empty()).map(String::from);
+        Self {
+            replace: set(replace),
+            append: set(append),
+        }
+    }
+
+    pub fn replaces(&self) -> bool {
+        self.replace.is_some()
+    }
+
+    pub fn appends(&self) -> bool {
+        self.append.is_some()
+    }
+
+    /// The appended text also goes into `authored`, which feeds the frame
+    /// fingerprint, so resuming with other text gets a new frame. Saved
+    /// sessions were fingerprinted with this `\n` join, so changing it
+    /// rebuilds every resumed frame.
+    pub fn context(
+        &self,
+        vars: &Vars,
+        instructions: &str,
+        slots: &ResolvedPrompts,
+        model: &Model,
+        tools: RequestTools,
+    ) -> RunContext {
+        let mut context = match &self.replace {
+            Some(system) => RunContext::fixed(system.clone(), tools).with_prompt_policy(slots),
+            None => RunContext::render(vars, instructions, slots, model, tools),
+        };
+        if let Some(append) = &self.append {
+            for text in [&mut context.system, &mut context.authored] {
+                text.push('\n');
+                text.push_str(append);
+            }
+        }
+        context
+    }
 }
 
 /// Each frontend brings its own, because only it knows how its prompt and
 /// tools are put together.
-pub type RunContextBuilder = Arc<dyn Fn(&Model, bool) -> RunContext + Send + Sync>;
+pub type RunContextBuilder =
+    Arc<dyn Fn(&Model, bool) -> BoxFuture<'static, RunContext> + Send + Sync>;
 
-fn hint_facts(slots: &ResolvedSlots) -> BTreeMap<String, String> {
+fn hint_facts(slots: &ResolvedPrompts) -> BTreeMap<String, String> {
     let mut hints: BTreeMap<String, String> = BTreeMap::new();
     for slot in Slot::iter() {
+        if slot.kind() == SlotKind::Singleton {
+            let content = slots.section(PromptId::System, slot);
+            if content != PromptId::System.default_section(slot) {
+                hints.insert(format!("prompt/{slot}"), content);
+            }
+            continue;
+        }
         for entry in slots.get(PromptId::System, slot) {
             hints
                 .entry(format!("{}/{slot}", entry.plugin))
@@ -130,7 +206,10 @@ pub(crate) struct LiveFrame {
     pub(crate) tools: RequestTools,
     /// What requests carry: the base tools, then the MCP part. It only grows.
     /// A tool whose server went away stays listed and fails at dispatch.
-    pub(crate) wire: Value,
+    /// Shared with the published snapshot, so a side request sends the same.
+    pub(crate) wire: Arc<Value>,
+    /// The model the wire was fitted for, as a spec.
+    pub(crate) model: String,
 }
 
 impl LiveFrame {
@@ -139,18 +218,26 @@ impl LiveFrame {
         if let Some(mcp) = mcp {
             mcp.extend_tools(&mut wire, ToolDeferral::for_model(model));
         }
-        Self { tools, wire }
+        Self {
+            tools,
+            wire: Arc::new(wire),
+            model: model.spec(),
+        }
     }
 
     /// Takes the MCP part from the stored frame, not the live servers. Which
     /// servers are up by now is just timing, and the model already saw the old
     /// list.
-    pub(crate) fn restore(tools: RequestTools, stored: &StoredFrame) -> Self {
+    pub(crate) fn restore(tools: RequestTools, stored: &StoredFrame, model: &Model) -> Self {
         let mut wire = tools.definitions().clone();
         if let Some(entries) = wire.as_array_mut() {
             entries.extend(stored.mcp_tools.iter().cloned());
         }
-        Self { tools, wire }
+        Self {
+            tools,
+            wire: Arc::new(wire),
+            model: model.spec(),
+        }
     }
 
     pub(crate) fn mcp_tools(&self) -> &[Value] {
@@ -167,7 +254,7 @@ impl LiveFrame {
         deferral: ToolDeferral,
     ) -> &[Value] {
         let before = self.wire.as_array().map_or(0, Vec::len);
-        mcp.append_late_tools(&mut self.wire, deferral);
+        mcp.append_late_tools(Arc::make_mut(&mut self.wire), deferral);
         self.wire.as_array().map_or(&[], |wire| &wire[before..])
     }
 }
@@ -175,6 +262,8 @@ impl LiveFrame {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FrameFit {
     Kept,
+    /// Nothing was lost: there was no frame, or only the facts of an imported
+    /// one, which has no prefix and so no cache.
     Built,
     /// An existing frame was replaced, losing the cache built under it.
     Rebuilt,
@@ -182,6 +271,23 @@ pub(crate) enum FrameFit {
 
 /// The one place a frame is made. Keeps `history`'s frame while `context` still
 /// fits it, else builds a new one from `context`.
+///
+/// A replaced frame takes facts with it that no update ever stated, like the
+/// cwd of the machine a session moved from. The transcript is full of them,
+/// and the model reads its tail more than the new prompt, so the new frame
+/// inherits them and the next update corrects them.
+///
+/// It inherits what the old frame stated at its start, before any update.
+/// [`History::told`] replays every update in the transcript on top anyway,
+/// so this tells the same thing today. A later rewind can cut those updates,
+/// and then the frame must not claim the model still heard them.
+///
+/// Thinking is signed against the prefix it was written under, so a new frame
+/// makes every signature in history invalid. An enforcing account answers
+/// with a 400, and a lenient one flags each block again on every request. The
+/// cache is gone anyway, so the signatures go here and the text stays for the
+/// transcript. Only lenient accounts lose anything: the old reasoning they
+/// still showed the model.
 pub(crate) fn fit_frame(
     history: &mut History,
     context: RunContext,
@@ -189,21 +295,33 @@ pub(crate) fn fit_frame(
     model: &Model,
 ) -> FrameFit {
     let fingerprint = fingerprint(&context, mcp, model);
-    match history.frame().cloned() {
+    match history
+        .frame()
+        .filter(|frame| frame.prefix().is_some())
+        .cloned()
+    {
         Some(stored) if stored.fingerprint == fingerprint => {
             if history.live_frame().is_none() {
-                history.adopt_frame(LiveFrame::restore(context.tools, &stored));
+                history.adopt_frame(LiveFrame::restore(context.tools, &stored, model));
+            } else {
+                history.refit_live(model);
             }
             FrameFit::Kept
         }
         stored => {
+            let inherited = history
+                .frame()
+                .map(|frame| inherited_facts(&frame.facts_at_start(), context.facts.as_ref()))
+                .unwrap_or_default();
             let live = LiveFrame::build(context.tools, mcp, model);
-            let frame = StoredFrame {
-                system: context.system,
+            let mut frame = StoredFrame::new(
+                context.system,
                 fingerprint,
-                facts: context.facts,
-                mcp_tools: live.mcp_tools().to_vec(),
-            };
+                context.facts,
+                live.mcp_tools().to_vec(),
+            );
+            frame.inherited = inherited;
+            history.unbind_thinking();
             history.set_frame(frame, live);
             if stored.is_some() {
                 FrameFit::Rebuilt
@@ -214,75 +332,90 @@ pub(crate) fn fit_frame(
     }
 }
 
+/// What the old frame stated at its start that `facts` states otherwise. Instructions and hints
+/// stay out: the new prompt states them in full, nothing in the transcript
+/// points back at them, and they are large. Plan mode is in no prompt, so
+/// updates carry it under any frame.
+fn inherited_facts(start: &LiveFacts, facts: Option<&PromptFacts>) -> FactsUpdate {
+    let (Some(held), Some(stated)) = (&start.prompt, facts) else {
+        return FactsUpdate::default();
+    };
+    let differs = |held: &String, stated: &String| (held != stated).then(|| held.clone());
+    FactsUpdate {
+        date: differs(&held.date, &stated.date),
+        model: differs(&held.model, &stated.model),
+        cwd: differs(&held.cwd, &stated.cwd),
+        ..FactsUpdate::default()
+    }
+}
+
 fn wrap_update(parts: &[String]) -> String {
     format!("{UPDATE_OPEN}{}{UPDATE_CLOSE}", parts.join("\n\n"))
 }
 
-fn plan_text(plan_path: &Path) -> String {
+fn plan_text(plan_path: &Path, prompts: &ResolvedPrompts) -> String {
     let vars = Vars::new().set("{plan_path}", plan_path.display().to_string());
-    vars.apply(PLAN_PROMPT).trim().to_owned()
+    prompts.render(PromptId::Plan, &vars, "").trim().to_owned()
 }
 
 /// The update entering plan mode sends, exactly as the model reads it.
-pub fn plan_mode_update(plan_path: &Path) -> String {
-    wrap_update(&[plan_text(plan_path)])
+pub fn plan_mode_update(plan_path: &Path, prompts: &ResolvedPrompts) -> String {
+    wrap_update(&[plan_text(plan_path, prompts)])
 }
 
 /// The update that brings the model from `told` to `now`, if anything
 /// changed. It says only what changed, and stores only that.
-pub(crate) fn context_update(told: &LiveFacts, now: &LiveFacts) -> Option<Message> {
+pub(crate) fn context_update(
+    told: &LiveFacts,
+    now: &LiveFacts,
+    prompts: &ResolvedPrompts,
+) -> Option<Message> {
     let update = told.changes_to(now);
     if update.is_empty() {
         return None;
     }
     let mut parts = Vec::new();
-    let mut topics = Vec::new();
-    let mut note = |topic: &str, text: String| {
-        topics.push(topic.to_owned());
-        parts.push(text);
-    };
     if let Some(date) = &update.date {
-        note("date", format!("Date is now {date}."));
+        parts.push(format!("Date is now {date}."));
     }
     if let Some(model) = &update.model {
-        note("model", format!("You are now running as {model}."));
+        parts.push(format!("You are now running as {model}."));
     }
     if let Some(cwd) = &update.cwd {
-        note("cwd", format!("Working directory is now {cwd}."));
+        parts.push(format!("Working directory is now {cwd}."));
     }
     if let Some(instructions) = &update.instructions {
-        let text = if instructions.trim().is_empty() {
+        parts.push(if instructions.trim().is_empty() {
             INSTRUCTIONS_GONE.to_owned()
         } else {
             format!("Project instructions now read:{instructions}")
-        };
-        note("instructions", text);
+        });
     }
     match &update.plan {
-        Some(PlanChange::Entered(path)) => note("plan mode", plan_text(path)),
-        Some(PlanChange::Ended) => note("build mode", PLAN_ENDED.to_owned()),
+        Some(PlanChange::Entered(path)) => parts.push(plan_text(path, prompts)),
+        Some(PlanChange::Ended) => parts.push(PLAN_ENDED.to_owned()),
         None => {}
     }
     for (key, content) in &update.hints {
-        match content {
-            Some(content) => note(key, format!("Updated `{key}`:\n{}", content.trim())),
-            None => note(key, format!("`{key}` no longer applies.")),
-        }
+        parts.push(match content {
+            Some(content) => format!("Updated `{key}`:\n{}", content.trim()),
+            None => format!("`{key}` no longer applies."),
+        });
     }
-    Some(Message::context_update(
-        wrap_update(&parts),
-        format!("{SUMMARY_PREFIX}{}", topics.join(", ")),
-        update,
-    ))
+    Some(Message::context_update(wrap_update(&parts), update))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
+    use maki_providers::test_support::isolated_home;
+
+    use super::super::history::{HistorySnapshot, SharedMessages};
     use super::*;
     use crate::AgentConfig;
     use crate::mcp::test_support::stub_session;
+    use arc_swap::ArcSwap;
     use serde_json::json;
     use test_case::test_case;
 
@@ -290,7 +423,13 @@ mod tests {
     const NEXT_DATE: &str = "2026-10-03";
     const HINT_KEY: &str = "memory/after_instructions";
     const NATIVE_MODEL: &str = "anthropic/claude-opus-5";
+    const OTHER_NATIVE_MODEL: &str = "anthropic/claude-sonnet-5";
     const CLIENT_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    const INSTRUCTIONS: &str = "\n\nProject instructions:\nbe nice";
+    const APPEND: &str = "You review the auth module only.";
+    const APPENDED: &str = "\nYou review the auth module only.";
+    const OTHER_APPEND: &str = "You review the billing module only.";
+    const REPLACE: &str = "You are a reviewer.";
 
     fn facts() -> LiveFacts {
         LiveFacts {
@@ -311,7 +450,7 @@ mod tests {
 
     #[test]
     fn unchanged_facts_tell_nothing() {
-        assert!(context_update(&facts(), &facts()).is_none());
+        assert!(context_update(&facts(), &facts(), &ResolvedPrompts::default()).is_none());
     }
 
     #[test_case(|f: &mut LiveFacts| prompt(f).date = NEXT_DATE.into(), NEXT_DATE ; "date")]
@@ -324,7 +463,7 @@ mod tests {
     fn changed_fact_is_told(change: fn(&mut LiveFacts), says: &str) {
         let mut now = facts();
         change(&mut now);
-        let update = context_update(&facts(), &now).unwrap();
+        let update = context_update(&facts(), &now, &ResolvedPrompts::default()).unwrap();
         let mut heard = facts();
         heard.apply(update.facts_update().unwrap());
         assert_eq!(heard, now);
@@ -346,8 +485,50 @@ mod tests {
         )
     }
 
+    /// A side request sends the published array to share the session's cache,
+    /// so it must match the next request's wire after every frame change.
+    #[test]
+    fn published_tools_are_the_live_wire() {
+        let native = model(NATIVE_MODEL);
+        let mirror: SharedMessages =
+            Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(Vec::new())));
+        let mut history = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
+        assert!(mirror.load().tools.is_none());
+        let in_sync = |history: &History, spec: &str| {
+            let (_, wire) = history.request_prefix().unwrap();
+            let published = mirror.load();
+            let published = published.tools.as_ref().unwrap();
+            assert_eq!((published.model.as_str(), &*published.wire), (spec, wire));
+        };
+
+        fit_frame(
+            &mut history,
+            context("a", ""),
+            Some(&stub_session(&[])),
+            &native,
+        );
+        in_sync(&history, NATIVE_MODEL);
+
+        let late = stub_session(&[("stub.alpha", "late tool")]);
+        let before = mirror.load().tools.clone().unwrap().wire;
+        history.append_late_tools(&late, ToolDeferral::for_model(&native));
+        assert_ne!(*before, *history.request_prefix().unwrap().1);
+        in_sync(&history, NATIVE_MODEL);
+
+        let switched = model(OTHER_NATIVE_MODEL);
+        assert_eq!(
+            fit_frame(&mut history, context("a", ""), Some(&late), &switched),
+            FrameFit::Kept
+        );
+        in_sync(&history, OTHER_NATIVE_MODEL);
+
+        history.restart(Vec::new());
+        assert!(mirror.load().tools.is_none());
+    }
+
     #[test]
     fn fingerprint_tracks_tools_authored_text_and_deferral() {
+        let _home = isolated_home();
         let native = model(NATIVE_MODEL);
         let base = fingerprint(&context("a", ""), None, &native);
         assert_eq!(base, fingerprint(&context("a", ""), None, &native));
@@ -362,5 +543,47 @@ mod tests {
             fingerprint(&context("a", ""), Some(&mcp), &model(CLIENT_MODEL)),
             "a model without tool search shapes the MCP entries another way"
         );
+    }
+
+    fn host_context(host: &HostPrompt) -> RunContext {
+        host.context(
+            &Vars::new(),
+            INSTRUCTIONS,
+            &ResolvedPrompts::default(),
+            &model(NATIVE_MODEL),
+            RequestTools::default(),
+        )
+    }
+
+    #[test_case(None, Some(APPEND), None, APPENDED ; "append_follows_rendered")]
+    #[test_case(Some(REPLACE), None, Some(REPLACE), "" ; "replace")]
+    #[test_case(Some(REPLACE), Some(APPEND), Some(REPLACE), APPENDED ; "replace_then_append")]
+    #[test_case(Some(""), Some(""), None, "" ; "empty_is_unset")]
+    fn host_prompt_composes_system(
+        replace: Option<&str>,
+        append: Option<&str>,
+        base: Option<&str>,
+        tail: &str,
+    ) {
+        let context = host_context(&HostPrompt::new(replace, append));
+        let rendered = host_context(&HostPrompt::default());
+        let base = base.unwrap_or(&rendered.system);
+        assert_eq!(context.system, format!("{base}{tail}"));
+    }
+
+    /// The text is not stored with the session, so a resume with other text
+    /// has to miss the stored frame and get an announced new one.
+    #[test_case(Some(APPEND), true ; "same_text")]
+    #[test_case(Some(OTHER_APPEND), false ; "other_text")]
+    #[test_case(None, false ; "no_text")]
+    fn host_prompt_shapes_fingerprint(append: Option<&str>, same: bool) {
+        let native = model(NATIVE_MODEL);
+        let started = fingerprint(
+            &host_context(&HostPrompt::new(None, Some(APPEND))),
+            None,
+            &native,
+        );
+        let resumed = fingerprint(&host_context(&HostPrompt::new(None, append)), None, &native);
+        assert_eq!(started == resumed, same);
     }
 }

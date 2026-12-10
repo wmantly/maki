@@ -1,21 +1,32 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
-use mlua::{Lua, MultiValue, Value as LuaValue};
-use regex::Regex;
+use mlua::{Lua, LuaString, MultiValue, Value as LuaValue};
+use regex::{Error as RegexError, Regex};
 use tree_sitter::{Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
+use crate::api::util::convert::TableExt;
 use crate::docs::{FnDoc, ParamDoc};
 use crate::language::Language;
 
 use super::node::LuaNode;
 
+const OPT_MAX_START_DEPTH: &str = "max_start_depth";
+
+const KNOWN_PREDICATES: &[&str] = &[
+    "eq?",
+    "match?",
+    "lua-match?",
+    "contains?",
+    "has-ancestor?",
+    "has-parent?",
+];
+
 #[allow(non_upper_case_globals)]
 const iter_captures__doc: FnDoc = FnDoc {
     name: "iter_captures",
-    args: "{node}, {source}, {start_row?}, {stop_row?}",
+    args: "{node}, {source}, {start_row?}, {stop_row?}, {opts?}",
     desc: "Iterates over every capture matched by this query. Each call to the returned iterator yields `(capture_index, node, metadata, match, active)`. Use this when you care about individual captures rather than whole pattern matches.",
     params: &[
         ParamDoc {
@@ -38,16 +49,22 @@ const iter_captures__doc: FnDoc = FnDoc {
             ty: "integer",
             desc: "Only match rows < this value (0-based).",
         },
+        ParamDoc {
+            name: "{opts?}",
+            ty: "table",
+            desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
+        },
     ],
     returns: "(function) Iterator yielding (integer, Node, table, table, integer).",
     guard: None,
+    value: false,
     example: "local q = maki.treesitter.query.parse(\"lua\", \"(identifier) @id\")\nfor idx, node, meta in q:iter_captures(root, source) do\n  print(idx, node:type())\nend",
 };
 
 #[allow(non_upper_case_globals)]
 const iter_matches__doc: FnDoc = FnDoc {
     name: "iter_matches",
-    args: "{node}, {source}, {start_row?}, {stop_row?}",
+    args: "{node}, {source}, {start_row?}, {stop_row?}, {opts?}",
     desc: "Iterates over every full pattern match in this query. Each call to the returned iterator yields `(pattern_index, captures, metadata, active)` where captures is a table keyed by capture index. Use this when you need all captures for a pattern together.",
     params: &[
         ParamDoc {
@@ -70,9 +87,15 @@ const iter_matches__doc: FnDoc = FnDoc {
             ty: "integer",
             desc: "Only match rows < this value (0-based).",
         },
+        ParamDoc {
+            name: "{opts?}",
+            ty: "table",
+            desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
+        },
     ],
     returns: "(function) Iterator yielding (integer, table, table, integer).",
     guard: None,
+    value: false,
     example: "local q = maki.treesitter.query.parse(\"lua\", \"(function_declaration name: (identifier) @name)\"\n)\nfor pat, captures, meta in q:iter_matches(root, source) do\n  for cap_idx, nodes in pairs(captures) do\n    print(nodes[1]:type())\n  end\nend",
 };
 
@@ -166,9 +189,10 @@ lua_table! {
 
 struct IterArgs {
     lua_node: LuaNode,
-    source: String,
+    source: LuaString,
     start_row: Option<usize>,
     stop_row: Option<usize>,
+    max_start_depth: Option<u32>,
 }
 
 impl IterArgs {
@@ -184,25 +208,30 @@ impl IterArgs {
         let source = args_iter
             .next()
             .and_then(|v| match v {
-                LuaValue::String(s) => s.to_str().ok().map(|s| s.to_owned()),
+                LuaValue::String(s) => Some(s),
                 _ => None,
             })
             .ok_or_else(|| mlua::Error::runtime(format!("{fn_name}: expected source as arg 2")))?;
 
         let start_row = args_iter.next().and_then(lua_to_usize);
         let stop_row = args_iter.next().and_then(lua_to_usize);
+        let max_start_depth = match args_iter.next() {
+            Some(LuaValue::Table(opts)) => opts.opt(OPT_MAX_START_DEPTH)?,
+            _ => None,
+        };
 
         Ok(Self {
             lua_node: lua_node.clone(),
             source,
             start_row,
             stop_row,
+            max_start_depth,
         })
     }
 }
 
-trait IterEntry: Send + Sync + 'static {
-    fn to_lua_values(&self, lua: &mlua::Lua) -> mlua::Result<MultiValue>;
+trait IterEntry: Send + 'static {
+    fn into_lua_values(self, lua: &mlua::Lua) -> mlua::Result<MultiValue>;
 }
 
 struct CaptureEntry {
@@ -212,14 +241,14 @@ struct CaptureEntry {
 }
 
 impl IterEntry for CaptureEntry {
-    fn to_lua_values(&self, lua: &mlua::Lua) -> mlua::Result<MultiValue> {
+    fn into_lua_values(self, lua: &mlua::Lua) -> mlua::Result<MultiValue> {
         let meta_table = lua.create_table()?;
         for (k, v) in &self.metadata {
             meta_table.set(k.as_str(), v.as_str())?;
         }
         Ok(MultiValue::from_iter([
-            LuaValue::Integer((self.capture_index + 1) as i64),
-            lua.pack(self.node.clone())?,
+            lua.pack(self.capture_index + 1)?,
+            lua.pack(self.node)?,
             LuaValue::Table(meta_table),
             LuaValue::Table(lua.create_table()?),
             LuaValue::Integer(1),
@@ -234,21 +263,21 @@ struct MatchEntry {
 }
 
 impl IterEntry for MatchEntry {
-    fn to_lua_values(&self, lua: &mlua::Lua) -> mlua::Result<MultiValue> {
+    fn into_lua_values(self, lua: &mlua::Lua) -> mlua::Result<MultiValue> {
         let captures_table = lua.create_table()?;
-        for (cap_idx, nodes) in &self.captures {
+        for (cap_idx, nodes) in self.captures {
             let nodes_table = lua.create_table()?;
-            for (j, n) in nodes.iter().enumerate() {
-                nodes_table.raw_set(j + 1, n.clone())?;
+            for (j, n) in nodes.into_iter().enumerate() {
+                nodes_table.raw_set(j + 1, n)?;
             }
-            captures_table.raw_set((*cap_idx as i64) + 1, nodes_table)?;
+            captures_table.raw_set((cap_idx as i64) + 1, nodes_table)?;
         }
         let meta_table = lua.create_table()?;
         for (k, v) in &self.metadata {
             meta_table.set(k.as_str(), v.as_str())?;
         }
         Ok(MultiValue::from_iter([
-            LuaValue::Integer((self.pattern_index + 1) as i64),
+            lua.pack(self.pattern_index + 1)?,
             LuaValue::Table(captures_table),
             LuaValue::Table(meta_table),
             LuaValue::Integer(1),
@@ -257,29 +286,28 @@ impl IterEntry for MatchEntry {
 }
 
 fn stateful_iter<E: IterEntry>(lua: &mlua::Lua, results: Vec<E>) -> mlua::Result<mlua::Function> {
-    let index = Arc::new(AtomicUsize::new(0));
-    let results = Arc::new(results);
-    lua.create_function(move |lua, ()| {
-        let i = index.fetch_add(1, Ordering::Relaxed);
-        if i >= results.len() {
-            return Ok(MultiValue::new());
-        }
-        results[i].to_lua_values(lua)
+    let mut results = results.into_iter();
+    lua.create_function_mut(move |lua, ()| {
+        results
+            .next()
+            .map_or_else(|| Ok(MultiValue::new()), |entry| entry.into_lua_values(lua))
     })
 }
 
-fn new_cursor(start_row: Option<usize>, stop_row: Option<usize>) -> QueryCursor {
+fn new_cursor(args: &IterArgs) -> QueryCursor {
     let mut cursor = QueryCursor::new();
-    if let Some(start) = start_row {
-        let end = stop_row.unwrap_or(usize::MAX);
+    if let Some(start) = args.start_row {
+        let end = args.stop_row.unwrap_or(usize::MAX);
         cursor.set_point_range(tree_sitter::Point::new(start, 0)..tree_sitter::Point::new(end, 0));
     }
+    cursor.set_max_start_depth(args.max_start_depth);
     cursor
 }
 
 fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureEntry>> {
-    let source_bytes = args.source.as_bytes();
-    let mut cursor = new_cursor(args.start_row, args.stop_row);
+    let source = args.source.as_bytes();
+    let source_bytes: &[u8] = &source;
+    let mut cursor = new_cursor(args);
     let mut regex_cache = HashMap::new();
     let mut results = Vec::new();
 
@@ -308,8 +336,9 @@ fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureE
 }
 
 fn collect_matches(query: &Query, args: &IterArgs) -> mlua::Result<Vec<MatchEntry>> {
-    let source_bytes = args.source.as_bytes();
-    let mut cursor = new_cursor(args.start_row, args.stop_row);
+    let source = args.source.as_bytes();
+    let source_bytes: &[u8] = &source;
+    let mut cursor = new_cursor(args);
     let mut regex_cache = HashMap::new();
     let mut results = Vec::new();
 
@@ -374,7 +403,43 @@ fn evaluate_predicates(
             metadata.insert(prop.key.to_string(), val.to_string());
         }
     }
+    predicates_hold(query, pattern_index, captures, source, regex_cache)
+}
 
+/// Whether {op}, with its `not-` and `any-` prefixes, is one
+/// [`predicates_hold`] knows. Tree-sitter itself only checks `eq?`,
+/// `match?` and `any-of?`, and hands the rest over untouched.
+pub(crate) fn is_known_predicate(op: &str) -> bool {
+    KNOWN_PREDICATES.contains(&parse_predicate_op(op).1)
+}
+
+/// The first regex of a `match?` or `lua-match?` in {pattern}, `not-` and
+/// `any-` forms included, that [`predicates_hold`] could not compile, since
+/// there it only makes the predicate fail.
+pub(crate) fn broken_regex(query: &Query, pattern: usize) -> Option<(&str, RegexError)> {
+    query
+        .general_predicates(pattern)
+        .iter()
+        .find_map(|predicate| {
+            let (_, base_op) = parse_predicate_op(&predicate.operator);
+            let ("match?" | "lua-match?", Some(QueryPredicateArg::String(regex))) =
+                (base_op, predicate.args.get(1))
+            else {
+                return None;
+            };
+            Regex::new(regex).err().map(|e| (regex.as_ref(), e))
+        })
+}
+
+/// The predicates tree-sitter leaves to its caller. `#set!` never gets
+/// here: tree-sitter files it under the pattern's property settings.
+pub(crate) fn predicates_hold(
+    query: &Query,
+    pattern_index: usize,
+    captures: &[tree_sitter::QueryCapture<'_>],
+    source: &[u8],
+    regex_cache: &mut HashMap<String, Option<Regex>>,
+) -> bool {
     for predicate in query.general_predicates(pattern_index) {
         let (mods, base_op) = parse_predicate_op(predicate.operator.as_ref());
         let args = &predicate.args;
@@ -399,9 +464,6 @@ fn evaluate_predicates(
             }
             "has-parent?" if eval_has_parent(captures, args) == mods.negated => {
                 return false;
-            }
-            "set!" => {
-                eval_set(args, metadata);
             }
             _ => {}
         }
@@ -550,15 +612,6 @@ fn eval_has_parent(captures: &[tree_sitter::QueryCapture<'_>], args: &[QueryPred
     cap.node
         .parent()
         .is_some_and(|p| p.kind() == type_name.as_ref())
-}
-
-fn eval_set(args: &[QueryPredicateArg], metadata: &mut HashMap<String, String>) {
-    let (Some(QueryPredicateArg::String(key)), Some(QueryPredicateArg::String(value))) =
-        (args.first(), args.get(1))
-    else {
-        return;
-    };
-    metadata.insert(key.to_string(), value.to_string());
 }
 
 fn lua_to_usize(v: LuaValue) -> Option<usize> {

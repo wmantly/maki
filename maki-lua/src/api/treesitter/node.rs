@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use maki_lua_macro::{lua_class, lua_fn};
 use mlua::{AnyUserData, Error, Function, Lua, MultiValue, Result as LuaResult, Value};
@@ -96,7 +95,7 @@ fn symbol(_lua: &Lua, this: &LuaNode) -> LuaResult<i64> {
 /// @return (string) Node identity string.
 #[lua_fn]
 fn id(_lua: &Lua, this: &LuaNode) -> LuaResult<String> {
-    Ok(format!("{}", this.ts_node()?.id()))
+    Ok(this.id.to_string())
 }
 
 /// Returns the range of this node as multiple return values.
@@ -109,26 +108,21 @@ fn id(_lua: &Lua, this: &LuaNode) -> LuaResult<String> {
 /// local sr, sc, er, ec = node:range()
 /// local sr, sc, sb, er, ec, eb = node:range(true)
 #[lua_fn]
-fn range(_lua: &Lua, this: &LuaNode, include_bytes: Option<bool>) -> LuaResult<MultiValue> {
+fn range(lua: &Lua, this: &LuaNode, include_bytes: Option<bool>) -> LuaResult<MultiValue> {
     let node = this.ts_node()?;
     let sp = node.start_position();
     let ep = node.end_position();
     if include_bytes.unwrap_or(false) {
-        Ok(MultiValue::from_iter([
-            Value::Integer(sp.row as i64),
-            Value::Integer(sp.column as i64),
-            Value::Integer(node.start_byte() as i64),
-            Value::Integer(ep.row as i64),
-            Value::Integer(ep.column as i64),
-            Value::Integer(node.end_byte() as i64),
-        ]))
+        lua.pack_multi((
+            sp.row,
+            sp.column,
+            node.start_byte(),
+            ep.row,
+            ep.column,
+            node.end_byte(),
+        ))
     } else {
-        Ok(MultiValue::from_iter([
-            Value::Integer(sp.row as i64),
-            Value::Integer(sp.column as i64),
-            Value::Integer(ep.row as i64),
-            Value::Integer(ep.column as i64),
-        ]))
+        lua.pack_multi((sp.row, sp.column, ep.row, ep.column))
     }
 }
 
@@ -248,15 +242,11 @@ fn iter_children(lua: &Lua, this: &LuaNode) -> LuaResult<Function> {
             entries.push((this.wrap(child), field));
         }
     }
-    let idx = Arc::new(AtomicUsize::new(0));
-    let entries = Arc::new(entries);
-    lua.create_function(move |lua, ()| {
-        let i = idx.fetch_add(1, Ordering::Relaxed);
-        if i >= entries.len() {
+    let mut entries = entries.into_iter();
+    lua.create_function_mut(move |lua, ()| {
+        let Some((child, field)) = entries.next() else {
             return Ok(MultiValue::new());
-        }
-        let (ref lua_node, ref field) = entries[i];
-        let child = lua_node.clone();
+        };
         Ok(MultiValue::from_iter([
             Value::UserData(lua.create_userdata(child)?),
             match field {

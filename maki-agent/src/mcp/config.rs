@@ -11,8 +11,9 @@ use serde::Deserialize;
 use toml_edit::DocumentMut;
 
 const MCP_CONFIG_FILE: &str = "mcp.toml";
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const MAX_TIMEOUT_MS: u64 = 300_000;
+pub(super) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const SECRET_NEEDS_CLIENT_ID: &str = "oauth.client_secret needs client_id";
+const HTTPS_CALLBACK_NEEDS_PORT: &str = "oauth.callback_scheme \"https\" needs callback_port to match the redirect URI registered with the provider";
 
 #[derive(Debug, Clone)]
 pub enum McpConfigError {
@@ -144,6 +145,9 @@ pub struct RawServerConfig {
     pub enabled: bool,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
+    /// Falls back to `timeout`, which bounded startup before this field existed.
+    #[serde(default)]
+    pub startup_timeout: Option<u64>,
     #[serde(default)]
     pub always_load: bool,
     #[serde(flatten)]
@@ -156,6 +160,7 @@ impl RawServerConfig {
         Self {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
+            startup_timeout: None,
             always_load: false,
             transport,
         }
@@ -192,16 +197,21 @@ pub struct RawHttpFields {
 pub struct ServerConfig {
     pub name: String,
     pub timeout: Duration,
+    /// Bounds the connect handshake and the tool and prompt listing, so a hung
+    /// server fails startup without waiting out a request timeout.
+    pub startup_timeout: Duration,
     /// Skip deferral: every tool from this server enters the context upfront
     /// instead of being discoverable through `tool_search`.
     pub always_load: bool,
     pub transport: Transport,
 }
 
-/// Static OAuth client used when the server has no registration endpoint.
-#[derive(Deserialize, Clone, Debug)]
+/// Without `client_id` the client is registered dynamically, so the
+/// `callback_*` fields still shape the redirect URI.
+#[derive(Deserialize, Clone, Debug, Default)]
 pub struct OauthClientConfig {
-    pub client_id: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
     #[serde(default)]
     pub client_secret: Option<String>,
     /// Fixed loopback port so the redirect URI can be pre-registered.
@@ -213,6 +223,18 @@ pub struct OauthClientConfig {
     /// Loopback hostname of the redirect URI (defaults to `127.0.0.1`).
     #[serde(default)]
     pub callback_hostname: Option<String>,
+    /// `https` is for providers that refuse http redirect URIs. Maki has no TLS
+    /// listener, so the user pastes the redirect URL from the browser instead.
+    #[serde(default)]
+    pub callback_scheme: CallbackScheme,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CallbackScheme {
+    #[default]
+    Http,
+    Https,
 }
 
 #[derive(Clone, Debug)]
@@ -315,9 +337,15 @@ pub fn parse_server(
             "server name '{name}' conflicts with built-in tool"
         )));
     }
-    if server.timeout == 0 || server.timeout > MAX_TIMEOUT_MS {
+    if server.timeout == 0 {
         return Err(McpError::Config(format!(
-            "server '{name}' timeout must be 1..={MAX_TIMEOUT_MS}"
+            "server '{name}' timeout must be > 0"
+        )));
+    }
+    let startup_timeout = server.startup_timeout.unwrap_or(server.timeout);
+    if startup_timeout == 0 {
+        return Err(McpError::Config(format!(
+            "server '{name}' startup_timeout must be > 0"
         )));
     }
     let transport = match server.transport {
@@ -338,12 +366,26 @@ pub fn parse_server(
                     "server '{name}' url must start with http:// or https://"
                 )));
             }
-            if let Some(path) = &cfg.oauth.as_ref().and_then(|o| o.callback_path.as_ref())
-                && (path.is_empty() || !path.starts_with('/'))
-            {
-                return Err(McpError::Config(format!(
-                    "server '{name}' oauth.callback_path must start with '/'"
-                )));
+            if let Some(oauth) = &cfg.oauth {
+                if oauth
+                    .callback_path
+                    .as_ref()
+                    .is_some_and(|p| p.is_empty() || !p.starts_with('/'))
+                {
+                    return Err(McpError::Config(format!(
+                        "server '{name}' oauth.callback_path must start with '/'"
+                    )));
+                }
+                if oauth.client_secret.is_some() && oauth.client_id.is_none() {
+                    return Err(McpError::Config(format!(
+                        "server '{name}' {SECRET_NEEDS_CLIENT_ID}"
+                    )));
+                }
+                if oauth.callback_scheme == CallbackScheme::Https && oauth.callback_port.is_none() {
+                    return Err(McpError::Config(format!(
+                        "server '{name}' {HTTPS_CALLBACK_NEEDS_PORT}"
+                    )));
+                }
             }
             Transport::Http {
                 url: cfg.url,
@@ -359,6 +401,7 @@ pub fn parse_server(
     Ok(ServerConfig {
         name,
         timeout: Duration::from_millis(server.timeout),
+        startup_timeout: Duration::from_millis(startup_timeout),
         always_load: server.always_load,
         transport,
     })
@@ -444,9 +487,8 @@ pub fn persist_enabled(
         fs::create_dir_all(parent)
             .map_err(|e| McpError::Config(format!("cannot create dir: {e}")))?;
     }
-    fs::write(config_path, doc.to_string())
-        .map_err(|e| McpError::Config(format!("cannot write {}: {e}", config_path.display())))?;
-    Ok(())
+    maki_storage::atomic_write(config_path, doc.to_string().as_bytes())
+        .map_err(|e| McpError::Config(format!("cannot write {}: {e}", config_path.display())))
 }
 
 fn read_config(path: &Path) -> Result<Option<McpConfig>, McpConfigError> {
@@ -488,6 +530,7 @@ fn read_config(path: &Path) -> Result<Option<McpConfig>, McpConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maki_config::project::{self, TrustMode};
     use maki_storage::paths::home;
     use test_case::test_case;
 
@@ -497,6 +540,7 @@ mod tests {
         RawServerConfig {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
+            startup_timeout: None,
             always_load: false,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: cmd.iter().map(|s| s.to_string()).collect(),
@@ -513,6 +557,7 @@ mod tests {
         RawServerConfig {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
+            startup_timeout: None,
             always_load: false,
             transport: RawTransport::Http(RawHttpFields {
                 url: url.to_string(),
@@ -594,12 +639,28 @@ environment = { GITHUB_TOKEN = "${MAKI_TEST_MCP_ENV_84421}" }
     }
 
     #[test_case(0               ; "zero")]
-    #[test_case(MAX_TIMEOUT_MS + 1 ; "over_max")]
     fn invalid_timeout_rejected(timeout: u64) {
         let mut cfg = stdio_raw(&["echo"]);
         cfg.timeout = timeout;
         let err = parse("srv", cfg).unwrap_err();
         assert!(err.to_string().contains("timeout"));
+    }
+
+    #[test_case(0 ; "zero")]
+    fn invalid_startup_timeout_rejected(startup_timeout: u64) {
+        let mut cfg = stdio_raw(&["echo"]);
+        cfg.startup_timeout = Some(startup_timeout);
+        let err = parse("srv", cfg).unwrap_err();
+        assert!(err.to_string().contains("startup_timeout"));
+    }
+
+    #[test_case("timeout = 120000", 120_000 ; "unset_follows_timeout")]
+    #[test_case("timeout = 120000\nstartup_timeout = 7000", 7_000 ; "explicit_wins")]
+    fn startup_timeout_resolution(fields: &str, expected_ms: u64) {
+        let config: McpConfig =
+            toml::from_str(&format!("[mcp.srv]\ncommand = [\"x\"]\n{fields}")).unwrap();
+        let parsed = parse("srv", config.mcp["srv"].clone()).unwrap();
+        assert_eq!(parsed.startup_timeout, Duration::from_millis(expected_ms));
     }
 
     #[test]
@@ -693,7 +754,7 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
             Transport::Http { url, oauth, .. } => {
                 assert_eq!(url, "https://mcp.acme.example.com/mcp");
                 let oauth = oauth.unwrap();
-                assert_eq!(oauth.client_id, "acme-client");
+                assert_eq!(oauth.client_id.as_deref(), Some("acme-client"));
                 assert_eq!(oauth.client_secret.as_deref(), Some("s3cret"));
                 assert_eq!(oauth.callback_port, Some(3118));
                 assert_eq!(oauth.callback_path.as_deref(), Some("/callback"));
@@ -715,6 +776,7 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
                 assert_eq!(oauth.client_secret, None);
                 assert_eq!(oauth.callback_port, None);
                 assert_eq!(oauth.callback_path, None);
+                assert_eq!(oauth.callback_scheme, CallbackScheme::Http);
             }
             _ => panic!("expected Http"),
         }
@@ -728,6 +790,33 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
         .unwrap();
         let err = parse("acme", config.mcp["acme"].clone()).unwrap_err();
         assert!(err.to_string().contains("callback_path"));
+    }
+
+    #[test]
+    fn oauth_https_without_client_id_parses() {
+        let config: McpConfig = toml::from_str(
+            "[mcp.acme]\nurl = \"https://mcp.acme.example.com/mcp\"\noauth = { callback_scheme = \"https\", callback_port = 3119 }\n",
+        )
+        .unwrap();
+        match parse("acme", config.mcp["acme"].clone()).unwrap().transport {
+            Transport::Http { oauth, .. } => {
+                let oauth = oauth.unwrap();
+                assert_eq!(oauth.client_id, None);
+                assert_eq!(oauth.callback_scheme, CallbackScheme::Https);
+            }
+            _ => panic!("expected Http"),
+        }
+    }
+
+    #[test_case("client_id = \"acme-client\", callback_scheme = \"https\"", HTTPS_CALLBACK_NEEDS_PORT ; "https_without_port")]
+    #[test_case("client_secret = \"s3cret\"",                                  SECRET_NEEDS_CLIENT_ID    ; "secret_without_client_id")]
+    fn oauth_invalid_rejected(fields: &str, expected: &str) {
+        let config: McpConfig = toml::from_str(&format!(
+            "[mcp.acme]\nurl = \"https://mcp.acme.example.com/mcp\"\noauth = {{ {fields} }}\n"
+        ))
+        .unwrap();
+        let err = parse("acme", config.mcp["acme"].clone()).unwrap_err();
+        assert!(err.to_string().contains(expected));
     }
 
     #[test_case("certs/ca.pem",                         "/etc/maki/certs/ca.pem" ; "relative_to_config_dir")]
@@ -789,7 +878,7 @@ command = ["project"]
         let (merged, errors) = load_config_inner(
             &project_dir,
             Some(&global_dir.join(MCP_CONFIG_FILE)),
-            ProjectConfig::for_project(&project_dir),
+            project::resolve_noninteractive(&project_dir, TrustMode::Session).project_config,
         );
         assert!(errors.is_empty());
         let all: Vec<_> = merged

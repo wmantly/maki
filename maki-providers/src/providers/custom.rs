@@ -4,18 +4,24 @@ use maki_config::providers::{
     ModelDef, Protocol, ProviderDef, ProvidersConfig, ThinkingFields, resolve_api_key_env,
     resolve_base_url, resolve_protocol,
 };
-use serde_json::json;
+use maki_storage::blocking;
+use serde_json::{Value, json};
 use tracing::warn;
 
-use super::ResolvedAuth;
 use super::anthropic::shared;
 use super::catalog;
 use super::codec::{CodecOptions, protocol_spec};
+use super::{KeyPool, ResolvedAuth};
 use crate::AgentError;
-use crate::model::{FastPricing, Model, ModelEntry, ModelInfo, ModelPricing, ModelTier};
-use crate::provider::Provider;
+use crate::model::{
+    FactSource, FactSources, FastPricing, Model, ModelEntry, ModelInfo, ModelPricing, ModelTier,
+};
+use crate::model_registry::{self, DeclaredTiers};
+use crate::provider::{ModelBatch, Provider, ProviderStatus};
 use crate::providers::Timeouts;
 use crate::spec::{ProviderRegistry, ProviderSpec};
+
+pub(crate) const THINKING_FIELD: &str = "thinking";
 
 /// What an `openai` model without `thinking_fields` spells, which is what the
 /// chat path sent before the fields existed. GLM and Kimi style gateways reason
@@ -23,11 +29,25 @@ use crate::spec::{ProviderRegistry, ProviderSpec};
 /// as its own fields, so the codec's one thinking pass sends it and a config
 /// that declares fields replaces it wholesale.
 static UNDECLARED_THINKING_FIELDS: LazyLock<ThinkingFields> = LazyLock::new(|| ThinkingFields {
-    off: json!({"thinking": {"type": "disabled"}})
+    off: json!({THINKING_FIELD: {"type": "disabled"}})
         .as_object()
         .cloned(),
     ..ThinkingFields::default()
 });
+
+/// Only the block maki adds on its own is ours to drop when a gateway refuses
+/// it. Whatever a user or a plugin put there goes out as they wrote it.
+pub(crate) fn carries_undeclared_thinking(model: &Model, body: &Value) -> bool {
+    let undeclared = &*UNDECLARED_THINKING_FIELDS;
+    let maki_sends = undeclared
+        .off
+        .as_ref()
+        .and_then(|off| off.get(THINKING_FIELD));
+    model.thinking_fields.as_deref() == Some(undeclared)
+        && body
+            .get(THINKING_FIELD)
+            .is_some_and(|sent| maki_sends == Some(sent))
+}
 
 /// Built-in and plugin slugs win in `from_spec` and `create`, so every custom
 /// path skips them. Ask the spec registry, not `builtin_provider`, which
@@ -41,36 +61,42 @@ pub fn base_spec(slug: &str) -> Option<&'static ProviderSpec> {
     Some(protocol_spec(config.get(slug)?.protocol?))
 }
 
-/// The credentials and the env var they came out of, which the codec carries
-/// as part of this provider's wire config.
-fn resolve_custom_auth(slug: &str) -> Result<(ResolvedAuth, String), AgentError> {
-    let config = ProvidersConfig::load();
-    let def = config.get(slug).ok_or_else(|| AgentError::Config {
+/// Whether [`base_spec`] answers for `slug`, for a caller past startup: a
+/// broken `providers.toml` reads as no entry instead of exiting.
+pub(crate) fn is_declared(slug: &str) -> bool {
+    ProvidersConfig::load_or_default()
+        .get(slug)
+        .is_some_and(|def| def.protocol.is_some())
+}
+
+fn unknown_provider(slug: &str) -> AgentError {
+    AgentError::Config {
         message: format!("unknown custom provider '{slug}'"),
-    })?;
-
-    let env_var = resolve_api_key_env(slug, Some(def));
-    let pool = super::KeyPool::resolve(slug, &env_var)?;
-
-    Ok((
-        ResolvedAuth::bearer(slug, pool.current())?
-            .with_base_url(resolve_base_url(slug, Some(def))),
-        env_var,
-    ))
+    }
 }
 
 pub fn create(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
     let config = ProvidersConfig::load();
-    let protocol = config
-        .get(slug)
-        .and_then(|def| def.protocol)
-        .ok_or_else(|| AgentError::Config {
-            message: format!("unknown custom provider '{slug}'"),
-        })?;
-    let (resolved, api_key_env) = resolve_custom_auth(slug)?;
+    let def = config.get(slug).ok_or_else(|| unknown_provider(slug))?;
+    let pool = KeyPool::resolve(slug, &resolve_api_key_env(slug, Some(def)))?;
+    create_from(slug, def, &pool, timeouts)
+}
+
+/// The provider for an entry already read from `providers.toml`, on a key
+/// already resolved for it, so discovery probes with the key it checked.
+fn create_from(
+    slug: &str,
+    def: &ProviderDef,
+    pool: &KeyPool,
+    timeouts: Timeouts,
+) -> Result<Box<dyn Provider>, AgentError> {
+    let protocol = def.protocol.ok_or_else(|| unknown_provider(slug))?;
+    let api_key_env = resolve_api_key_env(slug, Some(def));
+    let resolved = ResolvedAuth::bearer(slug, pool.current())?
+        .with_base_url(resolve_base_url(slug, Some(def)));
     let auth = Arc::new(Mutex::new(resolved));
 
-    // No `base_url`: `resolve_custom_auth` already put the configured origin in
+    // No `base_url`: the auth above already put the configured origin in
     // `auth.base_url`, which outranks anything the config could carry here, so
     // restating it would be the same string twice. The slug is what matters,
     // since that is how the compat layer finds `<SLUG>_BASE_URL` at all.
@@ -133,6 +159,7 @@ impl From<&ModelDef> for ModelEntry {
             thinking_fields: def.thinking_fields.clone(),
             family: None,
             default: false,
+            like: def.like.clone(),
         }
     }
 }
@@ -153,20 +180,45 @@ fn model_from_def(
         .find(|m| m.id == model_id)
         .map(ModelEntry::from)
         .unwrap_or_default();
-    let discovered = crate::model_registry::discovered(slug, model_id);
+    let discovered = model_registry::discovered(slug, model_id);
     let discovered = discovered.as_ref();
-    row.max_output_tokens = row
-        .max_output_tokens
-        .or_else(|| discovered.and_then(|d| d.max_output_tokens));
+    // What the endpoint says it serves outranks the row `like` borrows from.
+    let vision_source = match fill(
+        &mut row.supports_vision,
+        discovered.and_then(|d| d.supports_vision),
+    ) {
+        FactSource::Default => FactSource::Like,
+        source => source,
+    };
+    if !row.inherit_like() {
+        warn!(
+            slug,
+            model = model_id,
+            like = row.like.as_deref(),
+            "like names no model Maki knows, ignoring"
+        );
+    }
+    let max_output_source = fill(
+        &mut row.max_output_tokens,
+        discovered.and_then(|d| d.max_output_tokens),
+    );
     // Same precedence as the builtin path ([`Model::from_base`]): the `-1m`
     // suffix only stands in for a window nothing more specific reported, so a
     // proxy that answers /v1/models with its real cap still wins. Without this
     // arm a -1m variant on a custom Anthropic slug (cliproxy on Claude Max)
     // would read back as the 200K protocol default.
+    let context_source = fill(
+        &mut row.context_window,
+        discovered.and_then(|d| d.context_window),
+    );
     row.context_window = row
         .context_window
-        .or_else(|| discovered.and_then(|d| d.context_window))
         .or_else(|| shared::long_context_window(model_id));
+    let thinking_source = if row.supports_thinking.is_some() || row.thinking_fields.is_some() {
+        FactSource::Config
+    } else {
+        FactSource::Default
+    };
     // Resolved here rather than left to `Model::supports_thinking`, which would
     // reach the same spec through `custom::base_spec` and so re-read
     // providers.toml on every call, and would answer from whatever the builtin
@@ -197,14 +249,52 @@ fn model_from_def(
     // rates -- it is free at the point of use -- so fall back to the
     // published list price purely as the reference shown alongside the $0
     // bill.
-    let pricing = row.pricing.take().unwrap_or_default();
-    row.pricing = catalog_fallback_id(base, &pricing, subsidy_source.is_some(), model_id)
+    let declared_pricing = row.pricing.take();
+    let using_discovered_pricing = declared_pricing.is_none();
+    let discovered_pricing = discovered.and_then(|d| d.pricing.as_ref());
+    let pricing_source = match (&declared_pricing, discovered_pricing) {
+        (Some(_), _) => FactSource::Config,
+        (None, Some(_)) => FactSource::Discovery,
+        (None, None) => FactSource::Default,
+    };
+    let pricing = declared_pricing
+        .or_else(|| discovered_pricing.cloned())
+        .unwrap_or_default();
+    let list_price = catalog_fallback_id(base, &pricing, subsidy_source.is_some(), model_id)
         .and_then(|base_id| catalog::model_meta_if_available(super::anthropic::SLUG, base_id))
-        .and_then(|meta| meta.pricing)
-        .or(Some(pricing));
+        .and_then(|meta| meta.pricing);
+    let pricing_source = if list_price.is_some() {
+        FactSource::Catalog
+    } else {
+        pricing_source
+    };
+    row.pricing = list_price.or(Some(pricing));
     Model {
         subsidised_by: subsidy_source.map(Arc::from),
+        discovered_free: using_discovered_pricing
+            && discovered_pricing.is_some_and(ModelPricing::is_zero),
+        sources: FactSources {
+            context_window: context_source,
+            max_output_tokens: max_output_source,
+            pricing: pricing_source,
+            thinking: thinking_source,
+            vision: vision_source,
+        },
         ..row.to_model(slug, base, model_id.to_string())
+    }
+}
+
+/// A value the entry states is config. Otherwise discovery fills it, and a
+/// value neither gives is left to the protocol default.
+fn fill<T>(stated: &mut Option<T>, discovered: Option<T>) -> FactSource {
+    if stated.is_some() {
+        return FactSource::Config;
+    }
+    *stated = discovered;
+    if stated.is_some() {
+        FactSource::Discovery
+    } else {
+        FactSource::Default
     }
 }
 
@@ -238,6 +328,42 @@ pub fn startup_specs(tiers: &[ModelTier]) -> Vec<String> {
 }
 
 fn startup_specs_from(config: &ProvidersConfig, tiers: &[ModelTier]) -> Vec<String> {
+    custom_entries(config)
+        .into_iter()
+        .flat_map(|(slug, def)| {
+            let declared = tiers.iter().filter_map(move |&tier| {
+                declared_at(def, tier).map(|m| format!("{slug}/{}", m.id))
+            });
+            def.default_model.clone().into_iter().chain(declared)
+        })
+        .collect()
+}
+
+/// The tier table [`model_registry`] keeps for custom providers. A broken
+/// `providers.toml` reads as no declarations rather than exiting.
+pub(crate) fn declared_tiers() -> DeclaredTiers {
+    declared_tiers_from(&ProvidersConfig::load_or_default())
+}
+
+/// The first model declared at a tier wins, as in [`declared_at`].
+fn declared_tiers_from(config: &ProvidersConfig) -> DeclaredTiers {
+    let mut declared = DeclaredTiers::new();
+    for (slug, def) in custom_entries(config) {
+        for model in &def.models {
+            declared
+                .entry(slug.clone())
+                .or_default()
+                .entry(model.tier)
+                .or_insert_with(|| model.id.clone());
+        }
+    }
+    declared
+}
+
+/// Custom entries [`lookup_model`] can build a model for. Sorted by slug,
+/// because `providers.toml` loads into a `HashMap` and a startup pick must not
+/// change from one run to the next.
+fn custom_entries(config: &ProvidersConfig) -> Vec<(&String, &ProviderDef)> {
     let mut entries: Vec<_> = config
         .providers
         .iter()
@@ -245,17 +371,10 @@ fn startup_specs_from(config: &ProvidersConfig, tiers: &[ModelTier]) -> Vec<Stri
         .collect();
     entries.sort_unstable_by_key(|(slug, _)| *slug);
     entries
-        .into_iter()
-        .flat_map(|(slug, def)| {
-            let declared = tiers.iter().filter_map(move |&tier| {
-                def.models
-                    .iter()
-                    .find(|m| m.tier == tier)
-                    .map(|m| format!("{slug}/{}", m.id))
-            });
-            def.default_model.clone().into_iter().chain(declared)
-        })
-        .collect()
+}
+
+fn declared_at(def: &ProviderDef, tier: ModelTier) -> Option<&ModelDef> {
+    def.models.iter().find(|m| m.tier == tier)
 }
 
 /// Outcome of resolving a tier against `providers.toml` in a single read.
@@ -281,52 +400,98 @@ pub fn resolve_tier(slug: &str, tier: ModelTier) -> TierLookup {
         return TierLookup::Unknown;
     };
     let base = protocol_spec(protocol);
-    match def.models.iter().find(|m| m.tier == tier) {
+    match declared_at(def, tier) {
         Some(declared) => TierLookup::Model(model_from_def(def, base, slug, &declared.id)),
         None => TierLookup::NoModelForTier(base),
     }
 }
 
-/// Skip definitions handled by [`declared_model_specs`]; only HTTP `/models`
-/// goes through here, so an empty `discover_models = false` provider returns
-/// nothing and never hits the network.
-pub fn discover_models(timeouts: Timeouts) -> Vec<String> {
-    let config = ProvidersConfig::load();
-    let mut all_specs = Vec::new();
-    for slug in config.providers.keys() {
-        if is_builtin_slug(slug) {
-            continue;
-        }
-        let def = config.get(slug).unwrap();
-        if !def.discover_models {
-            continue;
-        }
-        if resolve_protocol(slug, Some(def)).is_none() {
-            continue;
-        }
-        match create(slug, timeouts) {
-            Ok(provider) => {
-                let slug_c = slug.clone();
-                let result = smol::block_on(provider.list_models());
-                match result {
-                    Ok(mut models) => {
-                        overlay_declared_tiers(def, &mut models);
-                        crate::model_registry::set_known_models(&slug_c, models.clone());
-                        for m in models {
-                            all_specs.push(format!("{slug_c}/{}", m.id));
+/// Reports each custom provider as one [`ModelBatch`]: a keyless entry as
+/// [`ProviderStatus::MissingKey`], a `discover_models` entry with its `/models`
+/// answer on top of its declared models, which stay as the fallback when the
+/// probe fails, and the rest with their declared models. Entries that need no
+/// probe go first, so a slow server holds none of them up. The declared tiers
+/// reach the registry from this same read, so tier lookups notice edits to
+/// `providers.toml`.
+pub async fn discover_models(timeouts: Timeouts, mut emit: impl FnMut(ModelBatch)) {
+    let (config, plans) = blocking(move || {
+        let config = ProvidersConfig::load();
+        let plans: Vec<Discovery> = custom_entries(&config)
+            .into_iter()
+            .map(|(slug, def)| Discovery::plan(slug, def, timeouts))
+            .collect();
+        (config, plans)
+    })
+    .await;
+    model_registry::set_declared(declared_tiers_from(&config));
+    let mut entries: Vec<_> = custom_entries(&config).into_iter().zip(plans).collect();
+    entries.sort_by_key(|((_, def), _)| def.discover_models);
+    for ((slug, def), plan) in entries {
+        let mut models: Vec<String> = def
+            .models
+            .iter()
+            .map(|m| format!("{slug}/{}", m.id))
+            .collect();
+        let status = match plan {
+            Discovery::MissingKey => {
+                models.clear();
+                ProviderStatus::MissingKey
+            }
+            Discovery::Declared => ProviderStatus::Live,
+            Discovery::Probe(provider) => match probe(slug, def, provider).await {
+                Ok(listed) => {
+                    for spec in listed {
+                        if !models.contains(&spec) {
+                            models.push(spec);
                         }
                     }
-                    Err(e) => {
-                        tracing::warn!(slug, error = %e, "failed to list models for custom provider");
-                    }
+                    ProviderStatus::Live
                 }
-            }
-            Err(e) => {
-                tracing::warn!(slug, error = %e, "failed to create custom provider");
-            }
+                Err(e) => {
+                    warn!(slug, error = %e, "failed to list models for custom provider");
+                    ProviderStatus::Failed(format!("{slug}: {e}"))
+                }
+            },
+        };
+        emit(ModelBatch {
+            provider: slug.clone(),
+            models,
+            status,
+        });
+    }
+}
+
+/// What discovery does with an entry. Deciding it reads the saved key and
+/// `[<slug>.headers]`, so every entry is decided in the blocking job that
+/// read `providers.toml`.
+enum Discovery {
+    MissingKey,
+    Declared,
+    Probe(Result<Box<dyn Provider>, AgentError>),
+}
+
+impl Discovery {
+    fn plan(slug: &str, def: &ProviderDef, timeouts: Timeouts) -> Self {
+        match KeyPool::resolve(slug, &resolve_api_key_env(slug, Some(def))) {
+            Err(_) => Self::MissingKey,
+            Ok(_) if !def.discover_models => Self::Declared,
+            Ok(pool) => Self::Probe(create_from(slug, def, &pool, timeouts)),
         }
     }
-    all_specs
+}
+
+async fn probe(
+    slug: &str,
+    def: &ProviderDef,
+    provider: Result<Box<dyn Provider>, AgentError>,
+) -> Result<Vec<String>, AgentError> {
+    let mut models = provider?.list_models().await?;
+    overlay_declared_tiers(def, &mut models);
+    model_registry::set_known_models(slug, models.clone());
+    Ok(models
+        .into_iter()
+        .map(|m| format!("{slug}/{}", m.id))
+        .collect())
 }
 
 /// Discovery via the openai compat layer never reports tiers, so stored models
@@ -343,16 +508,26 @@ fn overlay_declared_tiers(def: &ProviderDef, models: &mut [ModelInfo]) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use tokio::sync::mpsc::unbounded_channel;
+
     use maki_storage::sessions::Effort::High;
-    use serde_json::Value;
     use test_case::test_case;
 
+    use super::super::bearer_value;
     use super::*;
+    use crate::model::ModelFamily;
+    use crate::test_support::{Canned, Requests, isolated_home, serve};
     use crate::types::{ThinkingConfig, ThinkingFallback};
+    use crate::{Message, RequestOptions, StreamResponse};
 
     const FIELDS_MODEL: &str =
         r#"{"id":"m","thinking_fields":{"high":{"reasoning_effort":"xhigh"}}}"#;
     const STARTUP_TIERS: [ModelTier; 2] = [ModelTier::Strong, ModelTier::Medium];
+    const PROBED_SLUG: &str = "probed-gw";
+    const PROBED_KEY: &str = "sk-probed";
+    const PROBED_DECLARED_MODEL: &str = "declared";
+    const PROBED_MODELS_PAGE: &[Canned] = &[Canned::json(200, r#"{"data":[{"id":"listed"}]}"#)];
 
     fn openai_spec() -> &'static ProviderSpec {
         ProviderRegistry::get(super::super::openai::SLUG).unwrap()
@@ -384,7 +559,7 @@ mod tests {
             !specs.iter().any(|s| s.starts_with("opencode/")),
             "builtin slug must be skipped in custom listing: {specs:?}"
         );
-        assert!(specs.contains(&"my-custom/real-model".to_string()));
+        assert!(specs.iter().any(|spec| spec == "my-custom/real-model"));
 
         // Resolution owns the builtin slug regardless of the providers.toml entry.
         let model = Model::from_spec("opencode/shadow-model").unwrap();
@@ -413,6 +588,73 @@ mod tests {
         assert_eq!(startup_specs_from(&config, &STARTUP_TIERS), expected);
     }
 
+    #[test]
+    fn declared_tiers_keep_the_first_model_per_tier() {
+        let config: ProvidersConfig = toml::from_str(
+            "[local]\nprotocol = \"openai\"\n\
+             [[local.models]]\nid = \"first\"\ntier = \"compaction\"\n\
+             [[local.models]]\nid = \"second\"\ntier = \"compaction\"\n\
+             [[local.models]]\nid = \"big\"\ntier = \"strong\"",
+        )
+        .unwrap();
+        let local = BTreeMap::from([
+            (ModelTier::Compaction, "first".to_owned()),
+            (ModelTier::Strong, "big".to_owned()),
+        ]);
+        assert_eq!(
+            declared_tiers_from(&config),
+            DeclaredTiers::from([("local".to_owned(), local)])
+        );
+    }
+
+    const LIKE_TARGET: &str = "zai/glm-5.3";
+    const LIKE_SLUG: &str = "custom-gw";
+    const LIKE_MODEL: &str = "local-v4";
+
+    fn like_row(like: &str, fields: &str) -> ProviderDef {
+        serde_json::from_str(&format!(
+            r#"{{"protocol":"openai","models":[{{"id":"{LIKE_MODEL}","like":"{like}"{fields}}}]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn like_lends_capabilities_but_not_limits_or_price() {
+        let model = model_from_def(
+            &like_row(LIKE_TARGET, ""),
+            openai_spec(),
+            LIKE_SLUG,
+            LIKE_MODEL,
+        );
+        assert_eq!(model.family, ModelFamily::Glm);
+        assert_eq!(model.vision_with_source(), (false, FactSource::Like));
+        assert!(!model.supports_tool_examples());
+        assert_eq!(model.sources.context_window, FactSource::Default);
+        assert_eq!(model.context_window, openai_spec().fallback_context_window);
+        assert_eq!(model.max_output_tokens, openai_spec().fallback_max_output);
+        assert!(model.pricing.is_zero());
+    }
+
+    #[test]
+    fn a_stated_field_wins_over_like() {
+        let def = like_row(
+            LIKE_TARGET,
+            r#","supports_vision":true,"context_window":1024"#,
+        );
+        let model = model_from_def(&def, openai_spec(), LIKE_SLUG, LIKE_MODEL);
+        assert_eq!(model.vision_with_source(), (true, FactSource::Config));
+        assert_eq!(model.context_window, 1024);
+        assert_eq!(model.sources.context_window, FactSource::Config);
+    }
+
+    #[test]
+    fn an_unknown_like_is_ignored() {
+        let def = like_row("nobody/nothing", "");
+        let model = model_from_def(&def, openai_spec(), LIKE_SLUG, LIKE_MODEL);
+        assert_eq!(model.family, openai_spec().family);
+        assert_eq!(model.context_window, openai_spec().fallback_context_window);
+    }
+
     // The exact regression this fixes: discovery parsed context_window but
     // never stored it, so custom models always got the protocol fallback.
     #[test]
@@ -437,6 +679,91 @@ mod tests {
         assert_eq!(model.max_output_tokens, Some(expected_output));
     }
 
+    #[test_case(Some(true), Some(false), None, true ; "declared_outranks_discovery")]
+    #[test_case(None, Some(false), None, false ; "text_only_discovery_turns_vision_off")]
+    #[test_case(None, Some(true), None, true ; "image_discovery_keeps_vision_on")]
+    #[test_case(None, Some(true), Some(LIKE_TARGET), true ; "image_discovery_outranks_like")]
+    #[test_case(None, None, Some(LIKE_TARGET), false ; "like_fills_what_discovery_leaves_out")]
+    fn discovered_vision_flows_into_custom_model(
+        declared: Option<bool>,
+        discovered: Option<bool>,
+        like: Option<&str>,
+        expected: bool,
+    ) {
+        let slug = format!("custom-vision-test-{declared:?}-{discovered:?}-{like:?}");
+        let model_id = "vllm-model";
+        crate::model_registry::set_known_models(
+            &slug,
+            vec![ModelInfo {
+                supports_vision: discovered,
+                ..ModelInfo::id_only(model_id.to_string())
+            }],
+        );
+        let mut def = openai_def(model_id);
+        def.models[0].supports_vision = declared;
+        def.models[0].like = like.map(str::to_string);
+        let model = model_from_def(&def, openai_spec(), &slug, model_id);
+        assert_eq!(model.supports_vision(), expected);
+    }
+
+    const ENDPOINT_INPUT_PRICE: f64 = 0.5;
+    const ENDPOINT_OUTPUT_PRICE: f64 = 1.5;
+    const DECLARED_INPUT_PRICE: f64 = 3.0;
+    const DECLARED_OUTPUT_PRICE: f64 = 15.0;
+
+    fn seed_discovered_pricing(slug: &str, model_id: &str, pricing: ModelPricing) {
+        crate::model_registry::set_known_models(
+            slug,
+            vec![ModelInfo {
+                pricing: Some(pricing),
+                ..ModelInfo::id_only(model_id.to_string())
+            }],
+        );
+    }
+
+    #[test]
+    fn discovered_pricing_fills_a_model_with_no_declared_rates() {
+        let slug = "custom-discovery-pricing-test";
+        let model_id = "endpoint-priced";
+        seed_discovered_pricing(
+            slug,
+            model_id,
+            ModelPricing::per_million(ENDPOINT_INPUT_PRICE, ENDPOINT_OUTPUT_PRICE, 0.0, 0.0),
+        );
+
+        let model = model_from_def(&openai_def(model_id), openai_spec(), slug, model_id);
+        assert_eq!(model.pricing.input, ENDPOINT_INPUT_PRICE);
+        assert_eq!(model.pricing.output, ENDPOINT_OUTPUT_PRICE);
+    }
+
+    #[test]
+    fn declared_pricing_wins_over_discovered_pricing() {
+        let slug = "custom-declared-pricing-test";
+        let model_id = "declared-price-wins";
+        seed_discovered_pricing(
+            slug,
+            model_id,
+            ModelPricing::per_million(ENDPOINT_INPUT_PRICE, ENDPOINT_OUTPUT_PRICE, 0.0, 0.0),
+        );
+        let mut def = openai_def(model_id);
+        def.models[0].pricing_input = Some(DECLARED_INPUT_PRICE);
+        def.models[0].pricing_output = Some(DECLARED_OUTPUT_PRICE);
+
+        let model = model_from_def(&def, openai_spec(), slug, model_id);
+        assert_eq!(model.pricing.input, DECLARED_INPUT_PRICE);
+        assert_eq!(model.pricing.output, DECLARED_OUTPUT_PRICE);
+    }
+
+    #[test]
+    fn discovered_zero_price_marks_the_model_free() {
+        let slug = "custom-discovery-free-test";
+        let model_id = "endpoint-free";
+        seed_discovered_pricing(slug, model_id, ModelPricing::ZERO);
+
+        let model = model_from_def(&openai_def(model_id), openai_spec(), slug, model_id);
+        assert!(model.is_free());
+    }
+
     #[test]
     fn overlay_declared_tiers_sets_tier_for_declared_models_only() {
         let def: ProviderDef = serde_json::from_str(
@@ -451,6 +778,45 @@ mod tests {
         overlay_declared_tiers(&def, &mut models);
         assert_eq!(models[0].tier, Some(ModelTier::Strong));
         assert_eq!(models[1].tier, None);
+    }
+
+    #[test_case(Some(PROBED_KEY), ProviderStatus::Live, &["probed-gw/declared", "probed-gw/listed"] ; "keyed_entry_probes_on_the_key_it_checked")]
+    #[test_case(None, ProviderStatus::MissingKey, &[] ; "keyless_entry_reports_without_a_probe")]
+    #[tokio::test]
+    async fn discovery_probes_only_an_entry_with_a_key(
+        api_key: Option<&str>,
+        status: ProviderStatus,
+        models: &[&str],
+    ) {
+        let _home = isolated_home();
+        let (base_url, requests) = serve(PROBED_MODELS_PAGE);
+        let def = serde_json::from_value(json!({
+            "protocol": "openai",
+            "base_url": base_url,
+            "api_key": api_key,
+            "discover_models": true,
+            "models": [{"id": PROBED_DECLARED_MODEL}],
+        }))
+        .unwrap();
+        let mut config = ProvidersConfig::default();
+        config.upsert(PROBED_SLUG.into(), def);
+        config.save().unwrap();
+
+        let mut batches = Vec::new();
+        discover_models(Timeouts::default(), |batch| {
+            batches.push((batch.provider, batch.models, batch.status))
+        })
+        .await;
+
+        let sent: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.authorization().to_owned())
+            .collect();
+        assert_eq!(sent, Vec::from_iter(api_key.map(bearer_value)));
+        let expected = models.iter().map(|spec| spec.to_string()).collect();
+        assert_eq!(batches, [(PROBED_SLUG.to_owned(), expected, status)]);
     }
 
     /// A custom `openai` entry is the one place a user can hand us a model
@@ -493,6 +859,107 @@ mod tests {
         let base = protocol_spec(def.protocol.unwrap());
         let model = model_from_def(&def, base, "custom-gw", "m");
         assert_eq!(model.thinking_fields.is_some(), kept);
+    }
+
+    const GATEWAY_SLUG: &str = "litellm";
+    const GATEWAY_MODEL: &str = "gpt-5.6-terra";
+    const PROMPT: &str = "hi";
+    const LITELLM_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"error":{"message":"litellm.UnsupportedParamsError: azure does not support parameters: ['thinking'], for model=gpt-5.6-terra.","code":"400"}}"#,
+    );
+    const UNRELATED_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"error":{"message":"messages.0: thinking is not allowed in a user turn"}}"#,
+    );
+    const UNAVAILABLE: Canned =
+        Canned::json(503, r#"{"error":{"message":"upstream unavailable"}}"#);
+    const ANSWER: Canned = Canned::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+    );
+
+    struct Gateway {
+        provider: Box<dyn Provider>,
+        model: Model,
+        requests: Requests,
+    }
+
+    impl Gateway {
+        fn serve(thinking_fields: Value, script: &'static [Canned]) -> Self {
+            let (base_url, requests) = serve(script);
+            let def: ProviderDef = serde_json::from_value(json!({
+                "protocol": "openai",
+                "models": [{"id": GATEWAY_MODEL, "thinking_fields": thinking_fields}],
+            }))
+            .unwrap();
+            let auth = ResolvedAuth::new(GATEWAY_SLUG, Vec::new())
+                .unwrap()
+                .with_base_url(Some(base_url));
+            Self {
+                provider: super::super::codec::build(
+                    CodecOptions::new(Protocol::Openai, GATEWAY_SLUG),
+                    Arc::new(Mutex::new(auth)),
+                    Timeouts::default(),
+                ),
+                model: model_from_def(&def, openai_spec(), GATEWAY_SLUG, GATEWAY_MODEL),
+                requests,
+            }
+        }
+
+        async fn ask(&self) -> Result<StreamResponse, AgentError> {
+            let (tx, _rx) = unbounded_channel();
+            self.provider
+                .stream_message(
+                    &self.model,
+                    &[Message::user(PROMPT.to_owned())],
+                    "",
+                    &json!([]),
+                    &tx,
+                    RequestOptions::default(),
+                    None,
+                )
+                .await
+        }
+
+        fn sent_thinking(&self) -> Vec<bool> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.json().get(THINKING_FIELD).is_some())
+                .collect()
+        }
+    }
+
+    /// #1302. The last refusal fails the test if the block ever goes out again.
+    #[tokio::test]
+    async fn a_refused_default_thinking_block_is_dropped_and_remembered() {
+        const SCRIPT: &[Canned] = &[LITELLM_REFUSAL, ANSWER, ANSWER, LITELLM_REFUSAL];
+        let gateway = Gateway::serve(Value::Null, SCRIPT);
+
+        assert!(gateway.ask().await.is_ok());
+        assert!(gateway.ask().await.is_ok());
+        assert_eq!(gateway.sent_thinking(), [true, false, false]);
+    }
+
+    #[test_case(&[LITELLM_REFUSAL, UNAVAILABLE, LITELLM_REFUSAL, ANSWER] ; "replay_unavailable")]
+    #[test_case(&[UNRELATED_REFUSAL, UNRELATED_REFUSAL, LITELLM_REFUSAL, ANSWER] ; "refusal_that_only_mentions_thinking")]
+    #[tokio::test]
+    async fn a_failed_replay_is_not_remembered(script: &'static [Canned]) {
+        let gateway = Gateway::serve(Value::Null, script);
+
+        assert!(gateway.ask().await.is_err());
+        assert!(gateway.ask().await.is_ok());
+        assert_eq!(gateway.sent_thinking(), [true, false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_declared_thinking_block_is_never_dropped() {
+        const SCRIPT: &[Canned] = &[LITELLM_REFUSAL; 2];
+        let gateway = Gateway::serve(json!({"off": {THINKING_FIELD: {"type": "off"}}}), SCRIPT);
+
+        assert!(gateway.ask().await.is_err());
+        assert_eq!(gateway.sent_thinking(), [true]);
     }
 
     use crate::TokenUsage;

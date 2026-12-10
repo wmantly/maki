@@ -1,6 +1,8 @@
--- Every backend here is an MCP server that answers tools/call with a text
--- content block, so one SSE parser serves them all. What changes is the
--- endpoint, the tool name, the argument names, and how a key rides along.
+-- The MCP backends answer tools/call with a text content block, so one SSE
+-- parser serves them all; what changes is the endpoint, the tool name, the
+-- argument names, and how a key rides along. Two backends skip MCP: searxng
+-- is a plain GET /search?format=json (searxng.lua), and kagi a POST to its
+-- Search API (kagi.lua).
 
 return {
   exa = {
@@ -33,5 +35,15 @@ return {
         count = num_results,
       }
     end,
+  },
+  kagi = {
+    label = "Kagi",
+    transport = "kagi", -- POST /api/v1/search, no free tier
+    env = "KAGI_API_KEY",
+  },
+  searxng = {
+    label = "SearXNG",
+    transport = "searxng", -- plain GET /search?format=json
+    env = "SEARXNG_BASE_URL",
   },
 }

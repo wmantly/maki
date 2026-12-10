@@ -3,20 +3,19 @@
 -- dispatch live in Rust, which exposes primitives only (`maki.api.get_tools`,
 -- `maki.agent.call_tool`); orchestration policy is here.
 
-local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
 local partial = require("maki.partial")
 
-local DEFAULT_MAX_OUTPUT_LINES = 2000
-local DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024
 local MAX_SCRIPT_LINES = 2000
 local OPEN_READ_CHECK_LINES = 1
 local READ_INPUT_SLOTS = { "tool.read.input", "tool.*.input" }
+local LIST_INPUT_SLOTS = { "tool.list.input", "tool.*.input" }
 local OPEN_READ_HOOKED_ERR = "open() cannot read while a plugin hooks the read tool, call read() instead"
+local INSPECT_HOOKED_ERR = "os and pathlib cannot look at files while a plugin hooks the list tool, call list() instead"
+local MKDIR_BASH_HINT = ", create the directory with the bash tool instead"
 local OPEN_APPEND_UNSUPPORTED_ERR = "open() cannot append because the write tool has no append option"
 local NO_OUTPUT = "(no output)"
-local SEPARATOR = "──────"
 local CANCELLED_ERR = "cancelled"
 local TIME_LIMIT_SUBSTR = "time limit exceeded"
 -- Same marker the batch tool uses for a failed child, so a failure reads the
@@ -26,6 +25,66 @@ local ASYNCIO_GATHER = "asyncio.gather"
 local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning `"
   .. ERROR_PREFIX
   .. "...` for the failed call."
+-- Mistakes the description leaves out to save tokens on every request: the
+-- hint costs tokens only when the model actually makes one. Each key is a
+-- pattern for the start of the exception line, the first unindented line under
+-- the traceback header. A source preview is indented and a tool's error text
+-- sits behind `RuntimeError: <tool>: `, so neither can match, and neither can
+-- the later lines of a multi-line message.
+local EXCEPTION_LINE = "\n(%S[^\n]*)"
+local TOOLS_MODULE_HINT = "\n\nHint: tools are globals, call them directly. There is no `tools` module."
+local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep`."
+local MISSING_MODULE_HINT =
+  "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
+-- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
+-- so `key=d.get` fails as if the method were missing. A method the script does
+-- call is a real mistake, like `.get()` on a tool result, which is a string.
+local METHOD_VALUE_HINT =
+  "\n\nHint: a built-in method can be called here but not passed as a value, like `key=d.get`. Use a lambda: `key=lambda k: d[k]`."
+local MISSING_ATTRIBUTE = "'(%l+)' .*has no attribute '([%w_]+)'$"
+local IDENTIFIER_CHAR = "[%w_]"
+local CALL_OPEN = "^%s*%("
+-- The methods someone would hand to `key=`, `map` or `filter`. A name that
+-- is none of them is a field that does not exist, like `.stdout` on a tool
+-- result, and no lambda fixes that.
+local BUILTIN_METHODS = {
+  str = "upper lower strip lstrip rstrip split rsplit splitlines join replace startswith endswith find rfind index count format encode title capitalize casefold swapcase isdigit isalpha isalnum isspace isupper islower zfill partition rpartition removeprefix removesuffix",
+  dict = "get keys values items pop setdefault update copy __getitem__ __contains__",
+  list = "append extend insert pop remove index count sort reverse copy __getitem__ __contains__",
+  set = "add discard remove pop update union intersection difference issubset issuperset copy __contains__",
+}
+
+local function is_builtin_method(type_name, name)
+  for method in (BUILTIN_METHODS[type_name] or ""):gmatch("%S+") do
+    if method == name then
+      return true
+    end
+  end
+  return false
+end
+
+local function passed_as_value(exception, code)
+  local type_name, name = exception:match(MISSING_ATTRIBUTE)
+  if not is_builtin_method(type_name, name) then
+    return false
+  end
+  for after in code:gmatch("%." .. name .. "()") do
+    if not code:sub(after, after):match(IDENTIFIER_CHAR) and not code:match(CALL_OPEN, after) then
+      return true
+    end
+  end
+  return false
+end
+
+local ERROR_HINTS = {
+  { "^ModuleNotFoundError: No module named 'tools'", TOOLS_MODULE_HINT },
+  { "^ModuleNotFoundError: No module named", MISSING_MODULE_HINT },
+  { "^NameError: name 'tools' is not defined", TOOLS_MODULE_HINT },
+  { "^AttributeError: module 'asyncio' has no attribute", ASYNCIO_HINT },
+  { "^ImportError: cannot import name '[^']*' from 'asyncio'", ASYNCIO_HINT },
+  { "^AttributeError: '%l+' object has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
+  { "^AttributeError: type object '%l+' has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
+}
 -- `asyncio.gather` cancels its siblings the moment one call raises, throwing away
 -- results the model already paid for, so `gather` awaits each call in its own
 -- `try` instead. Awaiting one at a time is still concurrent: every call was made
@@ -41,6 +100,7 @@ import asyncio
 import sys
 import os
 import json
+import pathlib
 async def gather(*calls):
     if len(calls) == 1 and isinstance(calls[0], list):
         calls = calls[0]
@@ -76,7 +136,7 @@ local opts = maki.api.register_options(output_limits.extend({
 }))
 
 local function new_view(ctx, buf)
-  return ToolView.new(buf, { max_lines = ctx:tool_output_lines().code_execution or 30 })
+  return ToolView.new(buf, { max_lines = ctx:tool_output_lines().code_execution or 3 })
 end
 
 -- One body builder for every path (start preview, handler, restore), so the
@@ -103,13 +163,14 @@ local function build_body(ctx, code)
     if shown < total then
       out[#out + 1] = { { "... (" .. (total - shown) .. " lines) (click to expand)", "dim" } }
     end
-    out[#out + 1] = { { SEPARATOR, "dim" } }
     return out
   end
 
   view:set_header(header())
+  -- Flip the flag directly: `toggle` would flush the old header first, and
+  -- each flush walks every line of a script this long.
   buf:on("click", function()
-    view:toggle()
+    view.expanded = not view.expanded
     view:set_header(header())
   end)
 
@@ -128,8 +189,9 @@ local description = [[Execute Python in a sandbox where every tool is an async f
 Use for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!
 
 - All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.
-- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`.
-- Available libs: re, asyncio, sys, os, json. No other imports, no classes, no network access. `open()` works on text files.
+- Tool results are complete. Only what you print/return is capped.
+- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
+- Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
 - Fresh sandbox each run: no state persists between executions.
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
 - Skip it when a single tool call needs no transformation.
@@ -270,6 +332,16 @@ local function start(input, ctx)
   highlight()
 end
 
+local function hooked(slot_names)
+  local slots = maki.api.get_slots()
+  for _, name in ipairs(slot_names) do
+    if slots[name] and #slots[name].fillers > 0 then
+      return true
+    end
+  end
+  return false
+end
+
 -- `open()` rides on the read and write tools, so hooks, plugins that replace
 -- them, permission prompts, the file lock and plan mode all still apply. The
 -- read tool numbers and caps lines, so we ask it for one line just to get its
@@ -278,15 +350,17 @@ end
 -- installed we refuse rather than read the path it steered away from.
 -- A replacement write tool without `append` would drop the flag and overwrite
 -- the file, so appends are refused there.
-local function file_access(tools, schemas)
+-- Metadata and listings follow the list tool the same way, minus the call,
+-- since it never prompts and a walk would make one call per directory. mkdir
+-- has no tool of its own, so it only goes where the write tool would go
+-- without asking. The sandbox looks before it creates, so mkdir also needs
+-- `inspect`.
+local function file_access(tools, schemas, ctx)
   local files = {}
   if tools.read then
     files.read = function(path)
-      local slots = maki.api.get_slots()
-      for _, name in ipairs(READ_INPUT_SLOTS) do
-        if slots[name] and #slots[name].fillers > 0 then
-          return nil, OPEN_READ_HOOKED_ERR
-        end
+      if hooked(READ_INPUT_SLOTS) then
+        return nil, OPEN_READ_HOOKED_ERR
       end
       local _, err = tools.read({ path = path, offset = 1, limit = OPEN_READ_CHECK_LINES })
       if err then
@@ -303,11 +377,27 @@ local function file_access(tools, schemas)
       end
       return tools.write({ path = path, content = content, append = append })
     end
+    files.mkdir = function(path, parents)
+      local _, err = ctx:can_write(path)
+      if err then
+        return nil, err .. MKDIR_BASH_HINT
+      end
+      return maki.fs.mkdir(path, { parents = parents })
+    end
+  end
+  if tools.list then
+    files.inspect = function()
+      if hooked(LIST_INPUT_SLOTS) then
+        return nil, INSPECT_HOOKED_ERR
+      end
+      return true
+    end
   end
   return files
 end
 
 local function handler(input, ctx)
+  local started_at = os.time()
   local timeout = input.timeout or opts.timeout_secs
 
   local buf, view, highlight = build_body(ctx, input.code)
@@ -316,25 +406,24 @@ local function handler(input, ctx)
 
   view:append({ { "Waiting for output...", "dim" } })
 
+  local max_lines, max_bytes = output_limits.resolve(opts, ctx)
+
   local waiting = true
-  local output_parts = {}
+  local collected = output_limits.collector(max_lines, max_bytes)
   local function show(line)
     if waiting then
       waiting = false
       view:clear()
     end
-    output_parts[#output_parts + 1] = line
+    collected:append(line)
     view:append(line)
   end
-
-  local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 
   -- Memoized, because a cancel reaches us twice: once through the hook and
   -- again as the interpreter's error, and the view is painted only once.
   local cut_reply
   local function cut(reason)
-    cut_reply = cut_reply
-      or partial.cut(view, truncate(table.concat(output_parts, "\n"), max_lines, max_bytes), reason, timeout)
+    cut_reply = cut_reply or partial.cut(view, collected:result(), reason, timeout, started_at)
     return cut_reply
   end
 
@@ -359,7 +448,7 @@ local function handler(input, ctx)
       schemas[bind] = t.schema or {}
       tools[bind] = function(tool_input)
         if t.workflow_only then
-          return maki.agent.call_tool(ctx, name, tool_input, {})
+          return maki.agent.call_tool(ctx, name, tool_input)
         end
         -- The script clock stops while a tool call is awaited, so an explicit
         -- longer timeout on the call has to win over the script budget.
@@ -376,7 +465,7 @@ local function handler(input, ctx)
     preamble = PREAMBLE,
     on_output = show,
     tools = tools,
-    files = file_access(tools, schemas),
+    files = file_access(tools, schemas, ctx),
   })
 
   if err then
@@ -394,24 +483,35 @@ local function handler(input, ctx)
     -- The run is already paid for, so point a script that reached for
     -- `asyncio.gather` at the wrapper that would have kept its other results.
     local hint = input.code:find(ASYNCIO_GATHER, 1, true) and GATHER_HINT or ""
-    return { llm_output = err .. hint, is_error = true, body = buf }
+    local exception = err:match(EXCEPTION_LINE) or ""
+    for _, entry in ipairs(ERROR_HINTS) do
+      if exception:find(entry[1]) and (not entry.when or entry.when(exception, input.code)) then
+        hint = hint .. entry[2]
+        break
+      end
+    end
+    return { llm_output = output_limits.cut_middle(err .. hint, max_lines, max_bytes), is_error = true, body = buf }
   end
 
-  local output = result.stdout or ""
   if result.output then
     show("return: " .. result.output)
-    output = (#output > 0 and output .. "\n" or "") .. "return: " .. result.output
   end
-  if #output == 0 then
-    output = NO_OUTPUT
+
+  -- Every line already went through `show`, so the collector holds the
+  -- reply and a finished run keeps its tail just like a cut one. Full mode
+  -- promises the whole output, so a cut there is an error.
+  local over_full_limit = not max_bytes and collected:truncated()
+  local llm_output = collected:result()
+  if llm_output == "" then
+    llm_output = NO_OUTPUT
     view:clear()
     view:append({ { "No output", "dim" } })
+  elseif over_full_limit then
+    llm_output = llm_output .. "\n" .. output_limits.FULL_LIMIT_NOTE
   end
-
-  local llm_output = truncate(output, max_lines, max_bytes)
   view:finish()
 
-  return { llm_output = llm_output, body = buf }
+  return { llm_output = llm_output, is_error = over_full_limit, body = buf }
 end
 
 local function header(input)
@@ -446,9 +546,4 @@ maki.api.register_tool({
   handler = handler,
   header = header,
   restore = restore,
-})
-
-maki.api.register_prompt_hint({
-  slot = "efficient_tools",
-  content = "code_execution",
 })

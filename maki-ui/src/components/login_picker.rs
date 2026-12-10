@@ -1,9 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Wrap;
+use ratatui::widgets::{Paragraph, Wrap};
 
 use maki_config::providers::{self, Protocol, ProviderDef, ProvidersConfig, slugify};
 use maki_providers::catalog_providers_if_available;
@@ -13,14 +13,15 @@ use maki_storage::auth::{
 };
 use maki_storage::model::persist_model;
 
-use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::modal::Modal;
+use crate::components::{Overlay, chevron_span, field_line, painted_caret};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
 const TITLE: &str = " Login ";
 const CATALOG_UNAVAILABLE_SLUG: &str = "catalog-unavailable";
+const WRAP: Wrap = Wrap { trim: true };
 
 const PROTOCOLS: &[(&str, &str)] = &[
     ("openai", "OpenAI-compatible"),
@@ -35,6 +36,9 @@ struct ProviderItem {
     has_key: bool,
     has_env: bool,
     configured: bool,
+    /// Explicitly declared in `providers.toml`: Enter edits its endpoint
+    /// before asking for the key.
+    from_config: bool,
     section: Option<&'static str>,
 }
 
@@ -108,6 +112,12 @@ enum Step {
         slug: String,
         protocol: String,
     },
+    EditEndpoint {
+        input: TextBuffer,
+        slug: String,
+        name: String,
+        api_key_optional: bool,
+    },
     BuiltinUrl {
         input: TextBuffer,
         slug: String,
@@ -148,6 +158,11 @@ enum StepAction {
         slug: String,
         protocol: String,
     },
+    GoEditEndpoint {
+        slug: String,
+        name: String,
+        api_key_optional: bool,
+    },
     GoBuiltinUrl {
         slug: String,
         display_name: String,
@@ -156,6 +171,9 @@ enum StepAction {
         message: String,
         model_spec: Option<String>,
         slug: String,
+        /// The endpoint was written to providers.toml, so the running
+        /// provider still points at the old URL until it is rebuilt.
+        url_changed: bool,
     },
     Back,
     Close,
@@ -194,6 +212,7 @@ impl LoginPicker {
                     has_key,
                     has_env,
                     configured,
+                    from_config: false,
                     section: None,
                 }
             })
@@ -203,17 +222,16 @@ impl LoginPicker {
             if slug == "opencode" || providers::builtin_provider(slug).is_some() {
                 continue;
             }
-            let has_key = load_provider_credentials(&storage, slug).is_some();
-            let has_env = def
-                .api_key_env
-                .as_deref()
-                .is_some_and(|e| std::env::var(e).is_ok());
+            let has_key =
+                load_provider_credentials(&storage, slug).is_some() || def.api_key.is_some();
+            let has_env = std::env::var(providers::resolve_api_key_env(slug, Some(def))).is_ok();
             items.push(ProviderItem {
                 slug: slug.clone(),
                 display_name: def.display_name.clone().unwrap_or_else(|| slug.clone()),
                 has_key,
                 has_env,
                 configured: false,
+                from_config: true,
                 section: None,
             });
         }
@@ -232,6 +250,7 @@ impl LoginPicker {
                     has_key,
                     has_env,
                     configured: false,
+                    from_config: false,
                     section: Some("Providers from Models.dev"),
                 });
             }
@@ -242,6 +261,7 @@ impl LoginPicker {
                 has_key: false,
                 has_env: false,
                 configured: false,
+                from_config: false,
                 section: Some("Providers from Models.dev"),
             });
         }
@@ -252,6 +272,7 @@ impl LoginPicker {
             has_key: false,
             has_env: false,
             configured: false,
+            from_config: false,
             section: None,
         });
 
@@ -262,16 +283,31 @@ impl LoginPicker {
         self.step = Step::PickProvider(picker);
     }
 
-    pub fn handle_paste(&mut self, text: &str) -> bool {
+    /// Opens on `slug`'s own setup, as Enter on its row would.
+    pub fn open_for(&mut self, storage: StateDir, slug: &str) -> LoginPickerAction {
+        self.open(storage);
+        if let Step::PickProvider(picker) = &mut self.step
+            && picker.select_item_by(|item| item.slug == slug)
+        {
+            self.handle_key(KeyEvent::from(KeyCode::Enter))
+        } else {
+            LoginPickerAction::Consumed
+        }
+    }
+
+    /// A list step filters on what is pasted, as typing does. A step with no
+    /// field drops it.
+    pub fn handle_paste(&mut self, text: &str) {
         match &mut self.step {
+            Step::PickProvider(picker) => picker.handle_paste(text),
+            Step::PickPlan { picker, .. } => picker.handle_paste(text),
+            Step::CustomProtocol { picker, .. } => picker.handle_paste(text),
             Step::EnterKey { input, .. }
             | Step::CustomName { input }
             | Step::CustomUrl { input, .. }
-            | Step::BuiltinUrl { input, .. } => {
-                input.insert_text(text);
-                true
-            }
-            _ => false,
+            | Step::EditEndpoint { input, .. }
+            | Step::BuiltinUrl { input, .. } => input.insert_text(text),
+            Step::Closed | Step::Done { .. } => {}
         }
     }
 
@@ -284,6 +320,16 @@ impl LoginPicker {
                         StepAction::None
                     } else if item.slug == "custom" {
                         StepAction::GoCustomName
+                    } else if item.from_config {
+                        let slug = item.slug.clone();
+                        let config = providers::ProvidersConfig::load();
+                        let display_name =
+                            providers::resolve_display_name(&item.slug, config.get(&item.slug));
+                        return self.transition(StepAction::GoEditEndpoint {
+                            slug,
+                            name: display_name,
+                            api_key_optional: item.has_key || item.has_env,
+                        });
                     } else {
                         let slug = item.slug.clone();
                         let config = providers::ProvidersConfig::load();
@@ -336,6 +382,44 @@ impl LoginPicker {
                 }
                 PickerAction::Close => StepAction::Back,
                 PickerAction::Consumed | PickerAction::Toggle(..) => {
+                    return LoginPickerAction::Consumed;
+                }
+            },
+            Step::EditEndpoint {
+                input,
+                slug,
+                name,
+                api_key_optional,
+            } => match key.code {
+                KeyCode::Enter => {
+                    let base_url = input.value().trim().to_string();
+                    // An empty field keeps the endpoint the entry already has
+                    // (or the protocol default), and an unchanged URL is not
+                    // handed on: the key step then leaves providers.toml
+                    // alone, comments and key order included.
+                    let saved = providers::ProvidersConfig::load()
+                        .get(slug)
+                        .and_then(|d| d.base_url.clone());
+                    let builtin_url = if base_url.is_empty() || Some(&base_url) == saved.as_ref() {
+                        None
+                    } else {
+                        Some(base_url)
+                    };
+                    // The entry already exists in providers.toml; only its
+                    // base_url changes here, so hand the key step no custom
+                    // info and let it update the existing entry.
+                    StepAction::GoEnterKey {
+                        slug: slug.clone(),
+                        plan: None,
+                        display_name: name.clone(),
+                        custom: None,
+                        builtin_url,
+                        api_key_optional: *api_key_optional,
+                    }
+                }
+                KeyCode::Esc => StepAction::Back,
+                _ => {
+                    input.handle_key(key);
                     return LoginPickerAction::Consumed;
                 }
             },
@@ -416,6 +500,7 @@ impl LoginPicker {
                     let storage = storage.clone();
                     let custom_c = custom.take();
                     let builtin_url_c = builtin_url.take();
+                    let url_changed = builtin_url_c.is_some();
 
                     let has_key = !api_key.is_empty();
                     if has_key {
@@ -428,6 +513,7 @@ impl LoginPicker {
                                 message: format!("Error: {e}"),
                                 model_spec: None,
                                 slug: slug_c.clone(),
+                                url_changed: false,
                             });
                         }
                     }
@@ -455,6 +541,7 @@ impl LoginPicker {
                                 message: format!("Error saving config: {e}"),
                                 model_spec: None,
                                 slug: slug_c.clone(),
+                                url_changed: false,
                             });
                         }
                     } else {
@@ -472,6 +559,7 @@ impl LoginPicker {
                                     message: format!("Error saving config: {e}"),
                                     model_spec: None,
                                     slug: slug_c.clone(),
+                                    url_changed: false,
                                 });
                             }
                         }
@@ -506,6 +594,7 @@ impl LoginPicker {
                         message: msg,
                         model_spec: default_model,
                         slug: slug_c.clone(),
+                        url_changed,
                     }
                 }
                 KeyCode::Esc => StepAction::Back,
@@ -562,12 +651,11 @@ impl LoginPicker {
                 builtin_url,
                 api_key_optional,
             } => {
-                if custom.is_none()
-                    && let Some(url) = providers::resolve_login_url(&slug, plan.as_deref())
-                    && let Err(e) = open::that(&url)
-                {
-                    tracing::warn!(error = %e, url, "failed to open browser");
-                }
+                let login_url = if custom.is_none() {
+                    providers::resolve_login_url(&slug, plan.as_deref())
+                } else {
+                    None
+                };
                 self.step = Step::EnterKey {
                     input: TextBuffer::new(String::new()),
                     slug,
@@ -575,6 +663,28 @@ impl LoginPicker {
                     display_name,
                     custom,
                     builtin_url,
+                    api_key_optional,
+                };
+                match login_url {
+                    Some(url) => LoginPickerAction::OpenUrl(url),
+                    None => LoginPickerAction::Consumed,
+                }
+            }
+            StepAction::GoEditEndpoint {
+                slug,
+                name,
+                api_key_optional,
+            } => {
+                let url = providers::ProvidersConfig::load()
+                    .get(&slug)
+                    .and_then(|d| d.base_url.clone())
+                    .unwrap_or_default();
+                let mut input = TextBuffer::new(url);
+                input.move_end();
+                self.step = Step::EditEndpoint {
+                    input,
+                    slug,
+                    name,
                     api_key_optional,
                 };
                 LoginPickerAction::Consumed
@@ -638,10 +748,15 @@ impl LoginPicker {
                 message,
                 model_spec,
                 slug,
+                url_changed,
             } => {
                 self.step = Step::Done { message };
                 if let Some(spec) = model_spec {
-                    LoginPickerAction::Authenticated { model_spec: spec }
+                    LoginPickerAction::Authenticated {
+                        model_spec: spec,
+                        slug,
+                        url_changed,
+                    }
                 } else {
                     LoginPickerAction::Configured { slug }
                 }
@@ -659,69 +774,46 @@ impl LoginPicker {
         }
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
         match &mut self.step {
-            Step::Closed => Rect::default(),
+            Step::Closed => (Rect::default(), None),
             Step::PickProvider(picker) => picker.view(frame, area),
             Step::PickPlan { picker, .. } => picker.view(frame, area),
-            Step::CustomName { input } => {
-                let modal = Modal {
-                    title: " Provider name ",
-                    width_percent: 65,
-                    max_height_percent: 40,
-                };
-                let (popup, inner) = modal.render(frame, area, 2);
-                let t = theme::current();
-                let hint = Span::styled("Enter provider name, then Enter", t.input_placeholder);
-                let input_line = input_line_with_cursor(input);
-                frame.render_widget(
-                    ratatui::widgets::Paragraph::new(vec![Line::from(hint), input_line])
-                        .style(Style::new().bg(t.background))
-                        .wrap(Wrap { trim: true }),
-                    inner,
-                );
-                popup
-            }
+            Step::CustomName { input } => input_step_view(
+                frame,
+                area,
+                " Provider name ",
+                "Enter provider name, then Enter",
+                input,
+            ),
             Step::CustomProtocol { picker, .. } => picker.view(frame, area),
-            Step::CustomUrl { input, .. } => {
-                let modal = Modal {
-                    title: " Base URL ",
-                    width_percent: 65,
-                    max_height_percent: 40,
-                };
-                let (popup, inner) = modal.render(frame, area, 2);
-                let t = theme::current();
-                let hint = Span::styled("Enter base URL, then Enter", t.input_placeholder);
-                let input_line = input_line_with_cursor(input);
-                frame.render_widget(
-                    ratatui::widgets::Paragraph::new(vec![Line::from(hint), input_line])
-                        .style(Style::new().bg(t.background))
-                        .wrap(Wrap { trim: true }),
-                    inner,
-                );
-                popup
-            }
+            Step::CustomUrl { input, .. } => input_step_view(
+                frame,
+                area,
+                " Base URL ",
+                "Enter base URL, then Enter",
+                input,
+            ),
+            Step::EditEndpoint { input, .. } => input_step_view(
+                frame,
+                area,
+                " Base URL ",
+                "Edit base URL, then Enter",
+                input,
+            ),
             Step::BuiltinUrl {
                 input,
                 display_name,
                 ..
             } => {
-                let modal = Modal {
-                    title: &format!(" {display_name} "),
-                    width_percent: 65,
-                    max_height_percent: 40,
-                };
-                let (popup, inner) = modal.render(frame, area, 2);
-                let t = theme::current();
-                let hint = Span::styled("Edit host URL, or Enter to confirm", t.input_placeholder);
-                let input_line = input_line_with_cursor(input);
-                frame.render_widget(
-                    ratatui::widgets::Paragraph::new(vec![Line::from(hint), input_line])
-                        .style(Style::new().bg(t.background))
-                        .wrap(Wrap { trim: true }),
-                    inner,
-                );
-                popup
+                let title = format!(" {display_name} ");
+                input_step_view(
+                    frame,
+                    area,
+                    &title,
+                    "Edit host URL, or Enter to confirm",
+                    input,
+                )
             }
             Step::EnterKey {
                 input,
@@ -729,47 +821,38 @@ impl LoginPicker {
                 api_key_optional,
                 ..
             } => {
-                let modal = Modal {
-                    title: &format!(" {display_name} "),
-                    width_percent: 65,
-                    max_height_percent: 40,
-                };
-                let (popup, inner) = modal.render(frame, area, 2);
-                let t = theme::current();
-                let hint_text = if *api_key_optional {
+                let title = format!(" {display_name} ");
+                let hint = if *api_key_optional {
                     "Paste API key, or Enter to skip"
                 } else {
                     "Paste API key, then Enter"
                 };
-                let hint = Span::styled(hint_text, t.input_placeholder);
-                let input_line = input_line_with_cursor(input);
-                frame.render_widget(
-                    ratatui::widgets::Paragraph::new(vec![Line::from(hint), input_line])
-                        .style(Style::new().bg(t.background))
-                        .wrap(Wrap { trim: true }),
-                    inner,
-                );
-                popup
+                input_step_view(frame, area, &title, hint, input)
             }
             Step::Done { message } => {
                 let modal = Modal {
                     title: " Login ",
                     width_percent: 50,
+                    min_width: 0,
                     max_height_percent: 30,
                 };
                 let (popup, inner) = modal.render(frame, area, 1);
                 frame.render_widget(
-                    ratatui::widgets::Paragraph::new(Line::from(message.clone()))
+                    Paragraph::new(Line::from(message.clone()))
                         .style(Style::new().bg(theme::current().background)),
                     inner,
                 );
-                popup
+                (popup, None)
             }
         }
     }
 }
 
 impl Overlay for LoginPicker {
+    fn is_prompting(&self) -> bool {
+        false
+    }
+
     fn is_open(&self) -> bool {
         !matches!(self.step, Step::Closed)
     }
@@ -779,25 +862,339 @@ impl Overlay for LoginPicker {
     }
 }
 
-fn input_line_with_cursor(input: &TextBuffer) -> Line<'static> {
-    let t = theme::current();
-    let value = input.value();
-    let cursor_byte = TextBuffer::char_to_byte(&value, input.x());
-    let (before, rest) = value.split_at(cursor_byte);
-    let mut chars = rest.chars();
-    let cursor_char = chars.next().unwrap_or(' ');
-    let after = chars.as_str();
-    Line::from(vec![
-        super::chevron_span(),
-        Span::raw(before.to_string()),
-        Span::styled(cursor_char.to_string(), t.cursor),
-        Span::raw(after.to_string()),
-    ])
+fn step_modal(title: &str) -> Modal<'_> {
+    Modal {
+        title,
+        width_percent: 65,
+        min_width: 0,
+        max_height_percent: 40,
+    }
 }
 
+fn input_step_view(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    hint: &'static str,
+    input: &TextBuffer,
+) -> (Rect, Option<Position>) {
+    let (popup, inner) = step_modal(title).render(frame, area, 2);
+    let t = theme::current();
+    let hint_rows = Paragraph::new(hint).wrap(WRAP).line_count(inner.width);
+    let (input_line, caret) = field_line(
+        vec![chevron_span()],
+        input.value(),
+        input.cursor_byte(),
+        t.cursor,
+        Style::default(),
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(hint, t.input_placeholder)),
+            input_line,
+        ])
+        .style(Style::new().bg(t.background))
+        .wrap(WRAP),
+        inner,
+    );
+    (
+        popup,
+        painted_caret(frame.buffer_mut(), inner, &caret, hint_rows),
+    )
+}
+
+#[derive(Debug)]
 pub enum LoginPickerAction {
     Consumed,
     Close,
-    Authenticated { model_spec: String },
-    Configured { slug: String },
+    /// The provider's keys page should open in the browser.
+    OpenUrl(String),
+    Authenticated {
+        model_spec: String,
+        slug: String,
+        /// The endpoint was written, so the provider has to be rebuilt
+        /// before a model switch reuses the cached one.
+        url_changed: bool,
+    },
+    Configured {
+        slug: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::KeyModifiers;
+    use maki_providers::test_support::isolated_home;
+    use test_case::test_case;
+
+    use super::*;
+
+    const FIRST_LABEL: &str = "Alpha";
+    const SECOND_LABEL: &str = "Beta";
+    const PASTED_FILTER: &str = "bet";
+    const PLAN_BASE_URL: &str = "https://plan.example.test";
+    const SLUG: &str = "slug";
+    const WRONG_SELECTION: &str = "the paste did not filter the list";
+    const WRONG_STEP: &str = "the step is not the one built";
+
+    fn opened<T: PickerItem>(items: Vec<T>) -> ListPicker<T> {
+        let mut picker = ListPicker::new();
+        picker.open(items, TITLE);
+        picker
+    }
+
+    fn selected_label<T: PickerItem>(picker: &ListPicker<T>) -> Option<String> {
+        picker.selected_item().map(|item| item.label().to_owned())
+    }
+
+    fn provider_item(label: &str) -> ProviderItem {
+        ProviderItem {
+            slug: label.to_lowercase(),
+            display_name: label.to_owned(),
+            has_key: false,
+            has_env: false,
+            configured: false,
+            from_config: false,
+            section: None,
+        }
+    }
+
+    fn plan_item(label: &str) -> PlanItem {
+        PlanItem {
+            key: label.to_lowercase(),
+            display_name: label.to_owned(),
+            base_url: PLAN_BASE_URL.to_owned(),
+        }
+    }
+
+    fn picker_at(step: Step) -> LoginPicker {
+        LoginPicker {
+            step,
+            ..LoginPicker::new()
+        }
+    }
+
+    fn provider_step() -> Step {
+        Step::PickProvider(opened(vec![
+            provider_item(FIRST_LABEL),
+            provider_item(SECOND_LABEL),
+        ]))
+    }
+
+    fn plan_step() -> Step {
+        Step::PickPlan {
+            picker: opened(vec![plan_item(FIRST_LABEL), plan_item(SECOND_LABEL)]),
+            slug: SLUG.to_owned(),
+        }
+    }
+
+    fn protocol_step() -> Step {
+        Step::CustomProtocol {
+            picker: opened(vec![
+                ProtocolItem(SLUG, FIRST_LABEL),
+                ProtocolItem(SLUG, SECOND_LABEL),
+            ]),
+            slug: SLUG.to_owned(),
+        }
+    }
+
+    #[test_case(provider_step ; "provider_list")]
+    #[test_case(plan_step ; "plan_list")]
+    #[test_case(protocol_step ; "protocol_list")]
+    fn paste_filters_a_list_step(step: fn() -> Step) {
+        let mut picker = picker_at(step());
+        picker.handle_paste(PASTED_FILTER);
+
+        let selected = match &picker.step {
+            Step::PickProvider(list) => selected_label(list),
+            Step::PickPlan { picker, .. } => selected_label(picker),
+            Step::CustomProtocol { picker, .. } => selected_label(picker),
+            _ => panic!("{WRONG_STEP}"),
+        };
+        assert_eq!(selected.as_deref(), Some(SECOND_LABEL), "{WRONG_SELECTION}");
+    }
+
+    const SETUP_SLUG: &str = "declared-gateway";
+    const OLD_URL: &str = "https://old.example/v1";
+    const NEW_URL: &str = "https://new.example/v1";
+    const PRESERVED_ENV: &str = "DECLARED_GATEWAY_API_KEY";
+    const PRESERVED_PROTOCOL: &str = "anthropic";
+    const DISPLAY_NAME: &str = "Declared Gateway";
+
+    /// Seeds providers.toml and hands back the picker with its storage set.
+    /// The home guard and config path come back too, so tests can open the
+    /// picker or inspect the file after a step ran.
+    fn picker_with_config(seeded: &str) -> (tempfile::TempDir, std::path::PathBuf, LoginPicker) {
+        let home = isolated_home();
+        let config_dir = maki_storage::paths::config_dir().expect("config dir");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::write(config_dir.join("providers.toml"), seeded).expect("seed providers.toml");
+        let storage = StateDir::from_path(home.path().to_path_buf());
+        let mut picker = LoginPicker::new();
+        picker.storage = Some(storage);
+        (home, config_dir, picker)
+    }
+
+    fn endpoint_picker(
+        seeded: &str,
+        input: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, LoginPicker) {
+        let (home, config_dir, mut picker) = picker_with_config(seeded);
+        picker.step = Step::EditEndpoint {
+            input: TextBuffer::new(input.to_owned()),
+            slug: SETUP_SLUG.to_owned(),
+            name: DISPLAY_NAME.to_owned(),
+            api_key_optional: true,
+        };
+        (home, config_dir, picker)
+    }
+
+    /// A declared provider keeps protocol, api_key_env, models and headers
+    /// when the setup flow edits only its endpoint, and a written URL asks
+    /// for a provider rebuild so the model switch does not reuse the cached
+    /// one still pointing at the old address.
+    #[test]
+    fn setup_edits_only_the_endpoint_of_an_existing_entry() {
+        let (_home, _, mut picker) = endpoint_picker(
+            &format!(
+                "[{SETUP_SLUG}]\nprotocol = \"{PRESERVED_PROTOCOL}\"\nbase_url = \"{OLD_URL}\"\napi_key_env = \"{PRESERVED_ENV}\"\ndefault_model = \"kept-model\"\ndiscover_models = true\n\n[[{SETUP_SLUG}.models]]\nid = \"kept-model\"\ntier = \"strong\"\n"
+            ),
+            NEW_URL,
+        );
+        picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        // The endpoint edit hands the key step no custom info...
+        let Step::EnterKey {
+            custom,
+            builtin_url,
+            ..
+        } = &picker.step
+        else {
+            panic!("the endpoint edit did not advance to the key step");
+        };
+        assert!(
+            custom.is_none(),
+            "an existing entry is updated, not rewritten"
+        );
+        assert_eq!(builtin_url.as_deref(), Some(NEW_URL));
+        // ...and the key step writes only base_url onto the loaded entry.
+        let action = picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let LoginPickerAction::Authenticated {
+            model_spec,
+            slug,
+            url_changed,
+        } = &action
+        else {
+            panic!("a default model ends the setup authenticated, got {action:?}");
+        };
+        assert_eq!(model_spec, "kept-model");
+        assert_eq!(slug, SETUP_SLUG);
+        assert!(url_changed, "a written URL must ask for a provider rebuild");
+
+        let saved = ProvidersConfig::load();
+        let def = saved.get(SETUP_SLUG).expect("the entry survives");
+        assert_eq!(def.base_url.as_deref(), Some(NEW_URL));
+        assert_eq!(
+            def.protocol,
+            Some(Protocol::Anthropic),
+            "the protocol is preserved"
+        );
+        assert_eq!(def.api_key_env.as_deref(), Some(PRESERVED_ENV));
+        assert_eq!(def.models.len(), 1, "the declared models are preserved");
+        assert!(def.discover_models, "discover_models is preserved");
+    }
+
+    /// An entry that leaves `base_url` to the protocol default or a
+    /// `<SLUG>_BASE_URL` env must still be set up: an empty endpoint field
+    /// keeps the current endpoint instead of swallowing Enter, and the key
+    /// step then leaves providers.toml byte-identical.
+    #[test]
+    fn empty_endpoint_field_keeps_the_current_endpoint() {
+        let seeded = format!(
+            "# keep this comment\n[{SETUP_SLUG}]\nprotocol = \"openai\"\napi_key_env = \"{PRESERVED_ENV}\"\n"
+        );
+        let (_home, config_dir, mut picker) = endpoint_picker(&seeded, "");
+        picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let Step::EnterKey { builtin_url, .. } = &picker.step else {
+            panic!("an empty endpoint must still advance to the key step");
+        };
+        assert!(
+            builtin_url.is_none(),
+            "nothing changed, no URL is handed on"
+        );
+        let action = picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(action, LoginPickerAction::Configured { .. }),
+            "no URL change must not end in a model switch, got {action:?}"
+        );
+
+        let after = std::fs::read_to_string(config_dir.join("providers.toml")).unwrap();
+        assert_eq!(after, seeded, "providers.toml must stay byte-identical");
+    }
+
+    /// Re-entering the endpoint that is already saved is not a change, so it
+    /// must not rewrite providers.toml either.
+    #[test]
+    fn unchanged_endpoint_is_not_written_back() {
+        let seeded = format!(
+            "# keep this comment\n[{SETUP_SLUG}]\nprotocol = \"openai\"\nbase_url = \"{OLD_URL}\"\n"
+        );
+        let (_home, config_dir, mut picker) = endpoint_picker(&seeded, OLD_URL);
+        picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let Step::EnterKey { builtin_url, .. } = &picker.step else {
+            panic!("the endpoint step must advance to the key step");
+        };
+        assert!(builtin_url.is_none(), "the saved URL is not a change");
+        let action = picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(action, LoginPickerAction::Configured { .. }),
+            "no URL change must not end in a model switch, got {action:?}"
+        );
+
+        let after = std::fs::read_to_string(config_dir.join("providers.toml")).unwrap();
+        assert_eq!(after, seeded, "providers.toml must stay byte-identical");
+    }
+
+    /// An inline `api_key` in providers.toml counts as a key, so the
+    /// setup flow accepts an empty answer instead of forcing a re-paste.
+    /// No storage credential exists: only the file's `api_key` can satisfy
+    /// the check, so the test fails if the fix is reverted.
+    #[test]
+    fn inline_api_key_counts_as_saved_auth() {
+        let (_home, _, mut picker) = picker_with_config(&format!(
+            "[{SETUP_SLUG}]\nprotocol = \"openai\"\nbase_url = \"{OLD_URL}\"\napi_key = \"inline-secret\"\n"
+        ));
+        let storage = StateDir::from_path(_home.path().to_path_buf());
+        assert!(
+            load_provider_credentials(&storage, SETUP_SLUG).is_none(),
+            "no storage credential exists for the slug"
+        );
+        picker.open(storage);
+        let item = picker
+            .provider_items
+            .iter()
+            .find(|i| i.slug == SETUP_SLUG)
+            .expect("listed");
+        assert!(item.has_key, "an inline api_key counts as a saved key");
+    }
+
+    /// A hand-written entry with no `api_key_env` falls back to the
+    /// documented `<SLUG>_API_KEY` name, so a blank key must be accepted.
+    #[test]
+    fn default_api_key_env_counts_as_saved_auth() {
+        let (_home, _, mut picker) =
+            picker_with_config(&format!("[{SETUP_SLUG}]\nprotocol = \"openai\"\n"));
+        let env_var = format!("{}_API_KEY", SETUP_SLUG.to_uppercase().replace('-', "_"));
+        // SAFETY: Nextest runs this test in its own process, before any thread.
+        unsafe { std::env::set_var(&env_var, "from-env") };
+        picker.open(StateDir::from_path(_home.path().to_path_buf()));
+        let item = picker
+            .provider_items
+            .iter()
+            .find(|i| i.slug == SETUP_SLUG)
+            .expect("listed");
+        assert!(item.has_env, "the default env var name must count");
+        unsafe { std::env::remove_var(&env_var) };
+    }
 }

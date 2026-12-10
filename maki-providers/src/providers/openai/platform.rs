@@ -1,16 +1,17 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
-use flume::Sender;
-use maki_storage::StateDir;
 use maki_storage::auth::OAuthTokens;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::Effort;
+use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::{debug, warn};
+use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::{FastSupport, Model, ModelInfo};
+use crate::ThinkingConfig;
+use crate::headers::HeaderError;
+use crate::model::{FactSource, FastSupport, Model, ModelInfo};
 use crate::model_registry;
 use crate::provider::{BoxFuture, Provider};
 use crate::types::{EffortDialect, ThinkingFallback};
@@ -20,8 +21,10 @@ use crate::{
 };
 
 use super::auth;
+use crate::providers::ResolvedAuth;
+use crate::providers::codec::SessionCarrier;
+use crate::providers::managed_auth::ManagedAuth;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
-use crate::providers::{ResolvedAuth, UNAUTHORIZED_STATUS, needs_refresh, refreshed_tokens};
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(super::SLUG),
@@ -29,40 +32,41 @@ static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     base_url: Cow::Borrowed("https://api.openai.com/v1"),
     max_tokens_field: Cow::Borrowed("max_completion_tokens"),
     include_stream_usage: true,
+    usage_cost: false,
     provider_name: Cow::Borrowed("OpenAI"),
 };
 
-// Offline fallback; the Codex backend's `/models` is the source of truth.
-// Codex models match by their `-codex` substring in
-// `coding_plan_context_window`, so they are not listed here.
-pub(crate) const PLAN_MODELS: &[&str] = &[
-    "gpt-6.1-sol",
-    "gpt-6-sol",
-    "gpt-6-luna",
-    "gpt-6-astra",
-    "gpt-5.6-luna",
-    "gpt-5.6-terra",
-    "gpt-5.6-sol",
-    "gpt-5.5",
-    "gpt-5.4",
-    "gpt-5.4-mini",
-    "gpt-5.2",
-];
-
+const GPT_PREFIX: &str = "gpt-";
+const CODEX_MARKER: &str = "-codex";
+const CODEX_5_1_PREFIX: &str = "gpt-5.1-codex";
+const CODEX_5_1_MAX_PREFIX: &str = "gpt-5.1-codex-max";
+/// Spoken by every generation newer than the ones named in
+/// [`responses_dialect`], so a release reaches the right wire unannounced.
+const NEWEST_DIALECT: &EffortDialect<'static> = &dialect::GPT_6;
+/// How the chat completions path spells thinking for a model that does not.
+const CHAT_THINKING: ThinkingFallback = ThinkingFallback::Dialect(&dialect::STANDARD);
 const CODEX_PLAN_CONTEXT_WINDOW: u32 = 272_000;
 const GPT_5_6_PLAN_CONTEXT_WINDOW: u32 = 372_000;
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
-// The backend hides models newer than this Codex CLI version, so bump it when
-// a fresh model is missing from the list. 0.156.1 is the first line that
-// surfaces GPT-6 Sol / Luna in the picker, 0.159.x the first with GPT-6.1 Sol;
-// 0.159.1 is latest as of 2026-09-29.
-const CODEX_CLIENT_VERSION: &str = "0.159.1";
+// The backend lists a model only to clients at or past its minimal Codex CLI
+// version. That gate guards Codex CLI features Maki never uses, so Maki claims a
+// version no release will reach instead of trailing each one by an update.
+const CODEX_CLIENT_VERSION: &str = "999.0.0";
 const PLAN_MODELS_PATH: &str = "/models?client_version=";
 const LISTED_VISIBILITY: &str = "list";
 const ACCOUNT_ID_HEADER: &str = "chatgpt-account-id";
 const FAST_SERVICE_TIER: &str = "priority";
 const PROMPT_CACHE_KEY_FIELD: &str = "prompt_cache_key";
-const SESSION_AFFINITY_HEADERS: [&str; 2] = ["session-id", "x-client-request-id"];
+const SESSION_AFFINITY_HEADERS: &[Cow<'static, str>] = &[
+    Cow::Borrowed("session-id"),
+    Cow::Borrowed("x-client-request-id"),
+];
+/// Without a stable key the backend spreads a session's requests over cache
+/// shards, so an unchanged prefix still misses most of the time.
+const SESSION_AFFINITY: SessionCarrier = SessionCarrier {
+    headers: Cow::Borrowed(SESSION_AFFINITY_HEADERS),
+    body_field: Some(Cow::Borrowed(PROMPT_CACHE_KEY_FIELD)),
+};
 const IMAGE_MODALITY: &str = "image";
 const EMPTY_USAGE_ERROR: &str =
     "OpenAI usage response contained no plan or rate limits; the endpoint schema likely changed";
@@ -73,25 +77,41 @@ const SECONDS_PER_HOUR: u64 = 60 * 60;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 const SECONDS_PER_WEEK: u64 = 7 * SECONDS_PER_DAY;
 
-fn is_codex_model(model_id: &str) -> bool {
-    coding_plan_context_window(model_id).is_some()
+/// `gpt-6.2-sol` is `(6, 2)` and `gpt-6-luna` is `(6, 0)`.
+fn gpt_generation(model_id: &str) -> Option<(u32, u32)> {
+    let version = model_id.strip_prefix(GPT_PREFIX)?.split('-').next()?;
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-// Codex models match by substring so future releases route without a registry
-// edit; the named non-codex plans match exactly to avoid catching near-misses
-// like `gpt-5.6-terra-preview`.
-fn coding_plan_context_window(model_id: &str) -> Option<u32> {
-    if model_id.contains("-codex") {
-        return Some(CODEX_PLAN_CONTEXT_WINDOW);
+/// How the Responses API takes effort for a model, judged from its id so the
+/// models of a generation route alike, named or not. `None` keeps a model
+/// older than GPT-5.2 on chat completions.
+fn responses_dialect(model_id: &str) -> Option<&'static EffortDialect<'static>> {
+    if model_id.contains(CODEX_MARKER) {
+        let is_5_1 =
+            model_id.starts_with(CODEX_5_1_PREFIX) && !model_id.starts_with(CODEX_5_1_MAX_PREFIX);
+        return Some(if is_5_1 {
+            &dialect::CODEX_5_1
+        } else {
+            &dialect::CODEX
+        });
     }
-    if !PLAN_MODELS.contains(&model_id) {
-        return None;
+    match gpt_generation(model_id)? {
+        (6.., _) => Some(NEWEST_DIALECT),
+        (5, 6..) => Some(&dialect::GPT_5_6),
+        (5, 2..) => Some(&dialect::CODING_PLAN),
+        _ => None,
     }
-    Some(if model_id.starts_with("gpt-5.6-") {
-        GPT_5_6_PLAN_CONTEXT_WINDOW
-    } else {
-        CODEX_PLAN_CONTEXT_WINDOW
-    })
+}
+
+/// The plan window until the backend declares the model's own: the curated
+/// rows carry the platform API's far larger one.
+fn plan_context_window(model_id: &str) -> u32 {
+    match gpt_generation(model_id) {
+        Some((5, 6)) => GPT_5_6_PLAN_CONTEXT_WINDOW,
+        _ => CODEX_PLAN_CONTEXT_WINDOW,
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -137,6 +157,7 @@ pub(crate) struct PlanModelInfo {
 impl PlanModelInfo {
     fn dialect(&self) -> EffortDialect<'_> {
         EffortDialect {
+            name: None,
             supported: &self.efforts,
             adaptive: self.adaptive,
             off: self.off.then_some(dialect::OFF),
@@ -169,7 +190,7 @@ impl PlanModel {
         };
         ModelInfo {
             id: self.slug,
-            context_window: self.context_window,
+            context_window: self.context_window.filter(|&window| window > 0),
             max_output_tokens: None,
             pricing: None,
             supports_thinking: Some(!info.efforts.is_empty()),
@@ -203,10 +224,7 @@ fn parse_plan_models(
 }
 
 fn plan_account_id(auth: &ResolvedAuth) -> Option<&str> {
-    auth.headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(ACCOUNT_ID_HEADER))
-        .map(|(_, value)| value.as_str())
+    auth.header(ACCOUNT_ID_HEADER)
         .filter(|value| !value.is_empty())
 }
 
@@ -256,26 +274,15 @@ fn apply_plan_fast(
     }
 }
 
-/// Without a stable key the backend spreads a session's requests over cache
-/// shards, so an unchanged prefix still misses most of the time.
-fn apply_session_affinity(body: &mut Value, auth: &mut ResolvedAuth, session: &SessionRef) {
-    if !is_coding_plan(auth) {
-        return;
+fn apply_session_affinity(
+    body: &mut Value,
+    auth: &mut ResolvedAuth,
+    session: &SessionRef,
+) -> Result<(), HeaderError> {
+    if is_coding_plan(auth) {
+        SESSION_AFFINITY.apply(session, body, auth)?;
     }
-    body[PROMPT_CACHE_KEY_FIELD] = session.as_str().into();
-    for header in SESSION_AFFINITY_HEADERS {
-        auth.set_header(header, session.to_string());
-    }
-}
-
-fn static_plan_models() -> Vec<ModelInfo> {
-    super::SPEC
-        .models()
-        .iter()
-        .flat_map(|e| &e.prefixes)
-        .filter(|id| is_codex_model(id))
-        .map(|id| ModelInfo::id_only(id.clone()))
-        .collect()
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -302,10 +309,7 @@ struct CodexUsageWindow {
 
 pub struct OpenAi {
     compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    /// The stored OAuth tokens `auth` was built from, `None` for an API key.
-    tokens: Arc<Mutex<Option<OAuthTokens>>>,
-    storage: Option<StateDir>,
+    auth: ManagedAuth,
     system_prefix: Option<String>,
     /// Env / `providers.toml` override for the platform API, resolved once at
     /// construction. Used by the Responses (codex) path only; ChatGPT Coding
@@ -315,15 +319,10 @@ pub struct OpenAi {
 
 impl OpenAi {
     pub fn new(timeouts: crate::providers::Timeouts) -> Result<Self, AgentError> {
-        let storage = StateDir::resolve()?;
-        let (resolved, tokens) = auth::resolve(&storage)?;
-        let compat = OpenAiCompatProvider::new(&CONFIG, timeouts);
         Ok(Self {
+            auth: ManagedAuth::from_storage(&auth::OAUTH_FLOW)?,
+            compat: OpenAiCompatProvider::new(&CONFIG, timeouts),
             resolved_base_url: resolve_openai_base_url(),
-            compat,
-            auth: Arc::new(Mutex::new(resolved)),
-            tokens: Arc::new(Mutex::new(tokens)),
-            storage: Some(storage),
             system_prefix: None,
         })
     }
@@ -335,9 +334,7 @@ impl OpenAi {
         Self {
             resolved_base_url: resolve_openai_base_url(),
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts),
-            auth,
-            tokens: Arc::default(),
-            storage: None,
+            auth: ManagedAuth::externally_managed(&auth::OAUTH_FLOW, auth),
             system_prefix: None,
         }
     }
@@ -347,93 +344,19 @@ impl OpenAi {
         self
     }
 
-    fn current_auth(&self) -> ResolvedAuth {
-        self.auth.lock().unwrap().clone()
+    async fn codex_auth(&self) -> Result<ResolvedAuth, AgentError> {
+        self.codex_auth_from(self.auth.stored_tokens().await.as_ref())
     }
 
-    fn is_oauth(&self) -> bool {
-        self.storage.as_ref().is_some_and(auth::is_oauth)
-    }
-
-    /// Installs the result inside the closure so a dropped caller still leaves it in use.
-    async fn refresh_oauth(&self) -> Result<(), AgentError> {
-        let storage = self.storage.clone().ok_or_else(|| AgentError::Config {
-            message: "OAuth refresh not available for externally-managed auth".into(),
-        })?;
-        let rejected = self.auth.lock().unwrap().access_token().map(str::to_owned);
-        let shared = Arc::clone(&self.auth);
-        let held = Arc::clone(&self.tokens);
-        smol::unblock(move || {
-            match refreshed_tokens(
-                &storage,
-                auth::PROVIDER,
-                rejected.as_deref(),
-                auth::refresh_tokens,
-            ) {
-                Ok(fresh) => {
-                    *shared.lock().unwrap() = auth::build_oauth_resolved(&fresh)?;
-                    *held.lock().unwrap() = Some(fresh);
-                    Ok(())
-                }
-                Err(e) if e.is_retryable() => Err(e),
-                Err(e) => {
-                    warn!(error = %e, "OpenAI OAuth refresh failed, clearing stale tokens");
-                    let _ = maki_storage::auth::delete_tokens(&storage, auth::PROVIDER);
-                    if let Ok((fallback, tokens)) = auth::resolve(&storage) {
-                        *shared.lock().unwrap() = fallback;
-                        *held.lock().unwrap() = tokens;
-                    }
-                    Err(e)
-                }
-            }
-        })
-        .await?;
-        debug!("refreshed OpenAI OAuth token");
-        Ok(())
-    }
-
-    async fn refresh_if_stale(&self) -> Result<(), AgentError> {
-        let Some(storage) = self
-            .storage
-            .as_ref()
-            .filter(|s| needs_refresh(s, auth::PROVIDER, self.tokens.lock().unwrap().as_ref()))
-        else {
-            return Ok(());
-        };
-        match self.refresh_oauth().await {
-            Err(e) if !e.is_retryable() => auth::resolve(storage)
-                .map(drop)
-                .map_err(|e| AgentError::api(UNAUTHORIZED_STATUS, e.to_string())),
-            result => result,
-        }
-    }
-
-    async fn with_oauth_retry<T, F, Fut>(&self, f: F) -> Result<T, AgentError>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<T, AgentError>>,
-    {
-        let result = f().await;
-        if self.is_oauth()
-            && matches!(&result, Err(e) if e.is_auth_error())
-            && self.refresh_oauth().await.is_ok()
-        {
-            return f().await;
-        }
-        result
-    }
-
-    fn codex_auth(&self) -> Result<ResolvedAuth, AgentError> {
+    fn codex_auth_from(&self, tokens: Option<&OAuthTokens>) -> Result<ResolvedAuth, AgentError> {
         // Prefer OAuth tokens for the ChatGPT Coding Plan backend.
-        if let Some(storage) = self.storage.as_ref()
-            && let Some(tokens) = maki_storage::auth::load_tokens(storage, auth::PROVIDER)
-        {
-            return auth::build_coding_plan_resolved(&tokens);
+        if let Some(tokens) = tokens {
+            return auth::build_coding_plan_resolved(tokens);
         }
         // Fall back to standard API key via the Responses API. Env /
         // providers.toml base_url overrides the platform API only, never the
         // ChatGPT backend above.
-        let mut auth = self.current_auth();
+        let mut auth = self.auth.current();
         if auth.base_url.is_none() {
             auth.base_url = self
                 .resolved_base_url
@@ -444,7 +367,7 @@ impl OpenAi {
     }
 
     async fn fetch_plan_models(&self) -> Result<Vec<ModelInfo>, AgentError> {
-        let auth = self.codex_auth()?;
+        let auth = self.codex_auth().await?;
         let url = format!(
             "{}{PLAN_MODELS_PATH}{CODEX_CLIENT_VERSION}",
             auth::CODING_PLAN_BASE_URL
@@ -522,23 +445,41 @@ fn resolve_openai_base_url() -> Option<String> {
     maki_config::providers::configured_base_url(super::SLUG, config.get(super::SLUG))
 }
 
-// Codex models and GPT-6 drop `minimal` and never take an explicit "none", so
-// they get their own dialects; the plain plan models keep both.
-fn plan_dialect(model_id: &str) -> &'static EffortDialect<'static> {
-    if !model_id.contains("-codex") {
-        return if model_id.starts_with("gpt-6-") || model_id.starts_with("gpt-6.") {
-            &dialect::GPT_6
-        } else if model_id.starts_with("gpt-5.6-") {
-            &dialect::GPT_5_6
-        } else {
-            &dialect::CODING_PLAN
-        };
+/// The dialect of the Responses API for a model it serves. `None` sends the
+/// model down the chat completions path.
+fn plan_effort_dialect<'a>(
+    model_id: &str,
+    discovered: Option<&'a PlanModelInfo>,
+) -> Option<EffortDialect<'a>> {
+    discovered
+        .map(PlanModelInfo::dialect)
+        .or_else(|| responses_dialect(model_id).cloned())
+}
+
+/// A ChatGPT login opens only the Codex backend. On the chat completions path
+/// its token reaches the platform API, whose 401 reads as a dead login, so a
+/// model the listing has not named yet still goes to the Codex backend.
+fn routed_dialect<'a>(
+    model_id: &str,
+    discovered: Option<&'a PlanModelInfo>,
+    oauth: bool,
+) -> Option<EffortDialect<'a>> {
+    plan_effort_dialect(model_id, discovered).or_else(|| oauth.then(|| NEWEST_DIALECT.clone()))
+}
+
+pub(super) fn sends_thinking(model: &Model, choice: ThinkingConfig) -> ThinkingConfig {
+    let discovered = model_registry::provider_info::<PlanModelInfo>(&CONFIG.slug, &model.id);
+    match plan_effort_dialect(&model.id, discovered.as_deref()) {
+        Some(dialect) => dialect.sends(choice),
+        None => CHAT_THINKING.sends(model, choice),
     }
-    if model_id.starts_with("gpt-5.1-codex") && !model_id.starts_with("gpt-5.1-codex-max") {
-        &dialect::CODEX_5_1
-    } else {
-        &dialect::CODEX
-    }
+}
+
+pub(crate) fn thinking_fields_fallback(model: &Model) -> Option<ThinkingFallback> {
+    let discovered = model_registry::provider_info::<PlanModelInfo>(&CONFIG.slug, &model.id);
+    plan_effort_dialect(&model.id, discovered.as_deref())
+        .is_none()
+        .then_some(CHAT_THINKING)
 }
 
 impl Provider for OpenAi {
@@ -548,29 +489,33 @@ impl Provider for OpenAi {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            self.refresh_if_stale().await?;
+            let oauth = self.auth.uses_oauth().await?;
             let mut buf = String::new();
             let system = super::super::with_prefix(&self.system_prefix, system, &mut buf);
 
             let discovered =
                 model_registry::provider_info::<PlanModelInfo>(&CONFIG.slug, &model.id);
-            let plan_dialect = discovered
-                .as_deref()
-                .map(PlanModelInfo::dialect)
-                .or_else(|| is_codex_model(&model.id).then(|| plan_dialect(&model.id).clone()));
-            if let Some(dialect) = plan_dialect {
+            if let Some(dialect) = routed_dialect(&model.id, discovered.as_deref(), oauth) {
                 let stream_timeout = self.compat.stream_timeout();
                 return self
-                    .with_oauth_retry(|| async {
-                        let mut codex_auth = self.codex_auth()?;
-                        let mut body = super::responses::build_body(model, messages, system, tools);
+                    .auth
+                    .with_retry(|| async {
+                        let mut codex_auth = self.codex_auth().await?;
+                        let mut body = super::responses::build_body(
+                            model,
+                            messages,
+                            system,
+                            tools,
+                            false,
+                            super::responses::SystemChannel::DeveloperMessage,
+                        );
                         if let Some(session) = session_id {
-                            apply_session_affinity(&mut body, &mut codex_auth, session);
+                            apply_session_affinity(&mut body, &mut codex_auth, session)?;
                         }
                         super::responses::apply_responses_reasoning(
                             &mut body,
@@ -582,6 +527,7 @@ impl Provider for OpenAi {
                         super::responses::do_stream(
                             self.compat.client(),
                             model,
+                            &HeaderMap::new(),
                             &body,
                             event_tx,
                             &codex_auth,
@@ -592,101 +538,84 @@ impl Provider for OpenAi {
                     .await;
             }
 
-            let top_p = self.current_auth().top_p;
+            let top_p = self.auth.current().top_p;
             let mut body =
                 self.compat
                     .build_body(model, messages, system, tools, opts.thinking, top_p);
-            opts.thinking.apply_thinking(
-                &mut body,
-                model,
-                ThinkingFallback::Dialect(&dialect::STANDARD),
-            );
-            self.with_oauth_retry(|| async {
-                let auth = self.current_auth();
-                self.compat
-                    .do_stream(model, &[], &body, event_tx, &auth)
-                    .await
-            })
-            .await
+            opts.thinking
+                .apply_thinking(&mut body, model, CHAT_THINKING);
+            self.auth
+                .with_retry(|| async {
+                    let auth = self.auth.current();
+                    self.compat
+                        .do_stream(model, &HeaderMap::new(), &body, event_tx, &auth)
+                        .await
+                })
+                .await
         })
+    }
+
+    fn needs_model_discovery(&self) -> bool {
+        self.auth.held_tokens().is_some()
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
         Box::pin(async {
-            self.refresh_if_stale().await?;
-            if self.is_oauth() {
-                return Ok(
-                    match self.with_oauth_retry(|| self.fetch_plan_models()).await {
-                        Ok(models) => models,
-                        Err(e) => {
-                            warn!(error = %e, "Codex model listing failed, using static plan models");
-                            static_plan_models()
-                        }
-                    },
-                );
+            if self.auth.uses_oauth().await? {
+                return self.auth.with_retry(|| self.fetch_plan_models()).await;
             }
-            self.with_oauth_retry(|| async {
-                let auth = self.current_auth();
-                self.compat.do_list_models(&auth).await
-            })
-            .await
+            self.auth
+                .with_retry(|| async {
+                    let auth = self.auth.current();
+                    self.compat.do_list_models(&auth).await
+                })
+                .await
         })
     }
 
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async {
-            self.refresh_if_stale().await?;
-            if !self.is_oauth() {
+            if !self.auth.uses_oauth().await? {
                 return Ok(None);
             }
-            self.with_oauth_retry(|| async {
-                let auth = self.codex_auth()?;
-                let response = self.compat.get_text(&auth, USAGE_URL).await?;
-                Ok(Some(parse_usage(&response)?))
-            })
-            .await
+            self.auth
+                .with_retry(|| async {
+                    let auth = self.codex_auth().await?;
+                    let response = self.compat.get_text(&auth, USAGE_URL).await?;
+                    Ok(Some(parse_usage(&response)?))
+                })
+                .await
         })
     }
 
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async {
-            if self.is_oauth() {
-                self.refresh_oauth().await
-            } else {
-                Ok(())
-            }
-        })
+        Box::pin(self.auth.refresh_if_oauth())
     }
 
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async {
-            let Some(storage) = self.storage.clone() else {
-                return Ok(());
-            };
-            let (resolved, tokens) = smol::unblock(move || auth::resolve(&storage)).await?;
-            *self.auth.lock().unwrap() = resolved;
-            *self.tokens.lock().unwrap() = tokens;
-            debug!("reloaded OpenAI auth from storage");
-            Ok(())
-        })
+        Box::pin(self.auth.reload())
     }
 
     /// An api-key user gets no opinion at all: stamping `Unsupported` here
     /// would shadow the pricing gate in `Model::supports_fast` for good, and
     /// that gate is not ours to close.
     fn adjust_model(&self, model: &mut Model) {
-        if !self.is_oauth() {
+        let Some(tokens) = self.auth.held_tokens() else {
             return;
-        }
-        let auth = self.codex_auth().ok();
+        };
+        let auth = self.codex_auth_from(Some(&tokens)).ok();
         let info = model_registry::provider_info::<PlanModelInfo>(&CONFIG.slug, &model.id);
         model.supports_fast_override = Some(supports_plan_fast(
             auth.as_ref(),
             info.as_deref(),
             model_registry::discovery_complete(&CONFIG.slug),
         ));
-        if let Some(context_window) = coding_plan_context_window(&model.id) {
-            model.context_window = model.context_window.min(context_window);
+        let declared_window = model_registry::discovered(&CONFIG.slug, &model.id)
+            .and_then(|discovered| discovered.context_window);
+        let plan_window = plan_context_window(&model.id);
+        if declared_window.is_none() && plan_window < model.context_window {
+            model.context_window = plan_window;
+            model.sources.context_window = FactSource::Default;
         }
     }
 }
@@ -700,27 +629,52 @@ mod tests {
     use super::*;
     use crate::ThinkingConfig;
 
-    #[test_case("gpt-5.6-luna")]
-    #[test_case("gpt-5.6-terra")]
-    #[test_case("gpt-5.6-sol")]
-    fn gpt_5_6_models_use_coding_plan(model_id: &str) {
-        assert!(is_codex_model(model_id));
+    fn static_plan_models() -> Vec<ModelInfo> {
+        super::super::SPEC
+            .models()
+            .iter()
+            .flat_map(|e| &e.prefixes)
+            .filter(|id| responses_dialect(id).is_some())
+            .map(|id| ModelInfo::id_only(id.clone()))
+            .collect()
     }
 
-    #[test_case("gpt-6.1-sol", Some(272_000))]
-    #[test_case("gpt-6-sol", Some(272_000))]
-    #[test_case("gpt-6-luna", Some(272_000))]
-    #[test_case("gpt-6-astra", Some(272_000))]
-    #[test_case("gpt-5.6-luna", Some(372_000))]
-    #[test_case("gpt-5.6-terra", Some(372_000))]
-    #[test_case("gpt-5.6-sol", Some(372_000))]
-    #[test_case("gpt-5.5", Some(272_000))]
-    #[test_case("gpt-5.3-codex", Some(272_000))]
-    #[test_case("gpt-5.7-codex", Some(272_000) ; "unlisted codex model still routes")]
-    #[test_case("gpt-5.6-terra-preview", None ; "non-codex near-match is rejected")]
-    #[test_case("gpt-5.4-nano", None)]
-    fn coding_plan_context_window_resolves_plan_models(model_id: &str, expected: Option<u32>) {
-        assert_eq!(coding_plan_context_window(model_id), expected);
+    #[test_case("gpt-7-nova", Some(NEWEST_DIALECT) ; "future_generation_takes_newest_dialect")]
+    #[test_case("gpt-6.3-sol", Some(&dialect::GPT_6) ; "unnamed_gpt_6_release")]
+    #[test_case("gpt-6.2-astra", Some(&dialect::GPT_6) ; "gpt_6_2")]
+    #[test_case("gpt-6-luna", Some(&dialect::GPT_6) ; "gpt_6")]
+    #[test_case("gpt-5.6-terra-preview", Some(&dialect::GPT_5_6) ; "gpt_5_6_variant")]
+    #[test_case("gpt-5.5", Some(&dialect::CODING_PLAN) ; "gpt_5_5")]
+    #[test_case("gpt-5.4-nano", Some(&dialect::CODING_PLAN) ; "gpt_5_4_nano")]
+    #[test_case("gpt-5.2", Some(&dialect::CODING_PLAN) ; "gpt_5_2")]
+    #[test_case("gpt-5.7-codex", Some(&dialect::CODEX) ; "unnamed_codex")]
+    #[test_case("gpt-5.1-codex-mini", Some(&dialect::CODEX_5_1) ; "codex_5_1")]
+    #[test_case("gpt-5.1-codex-max", Some(&dialect::CODEX) ; "codex_5_1_max")]
+    #[test_case("gpt-5.1", None ; "gpt_5_1_stays_on_chat")]
+    #[test_case("gpt-4.1-mini", None ; "gpt_4_1_stays_on_chat")]
+    #[test_case("o3", None ; "o_series_stays_on_chat")]
+    #[test_case("gpt-latest", None ; "unversioned_id_stays_on_chat")]
+    fn responses_dialect_follows_generation(model_id: &str, expected: Option<&EffortDialect>) {
+        assert_eq!(responses_dialect(model_id), expected);
+    }
+
+    #[test_case("gpt-6.2-sol", 272_000)]
+    #[test_case("gpt-7-nova", 272_000)]
+    #[test_case("gpt-5.3-codex", 272_000)]
+    #[test_case("gpt-5.6-luna", 372_000)]
+    fn plan_context_window_follows_generation(model_id: &str, expected: u32) {
+        assert_eq!(plan_context_window(model_id), expected);
+    }
+
+    #[test_case("gpt-daybreak-blue", true, Some(NEWEST_DIALECT) ; "oauth_sends_any_model_to_codex")]
+    #[test_case("gpt-daybreak-blue", false, None ; "api_key_sends_unknown_model_to_chat")]
+    #[test_case("gpt-6.2-sol", false, Some(&dialect::GPT_6) ; "api_key_sends_new_generation_to_responses")]
+    fn undiscovered_models_route_by_login(
+        model_id: &str,
+        oauth: bool,
+        expected: Option<&EffortDialect>,
+    ) {
+        assert_eq!(routed_dialect(model_id, None, oauth).as_ref(), expected);
     }
 
     #[test_case(ThinkingConfig::Adaptive, "gpt-5.3-codex", "medium" ; "adaptive")]
@@ -754,35 +708,14 @@ mod tests {
     ) {
         let model = Model::from_spec(&format!("openai/{model_id}")).unwrap();
         let mut body = json!({});
-        responses::apply_responses_reasoning(&mut body, thinking, &model, plan_dialect(&model.id));
+        responses::apply_responses_reasoning(
+            &mut body,
+            thinking,
+            &model,
+            responses_dialect(&model.id).unwrap(),
+        );
         assert_eq!(body["reasoning"]["effort"], expected);
         assert!(body.get("reasoning_effort").is_none());
-    }
-
-    #[test]
-    fn plan_models_have_a_reviewed_dialect() {
-        const EXPECTED: &[(&str, &EffortDialect)] = &[
-            ("gpt-6-sol", &dialect::GPT_6),
-            ("gpt-6-luna", &dialect::GPT_6),
-            ("gpt-6-astra", &dialect::GPT_6),
-            ("gpt-6.1-sol", &dialect::GPT_6),
-            ("gpt-5.6-luna", &dialect::GPT_5_6),
-            ("gpt-5.6-terra", &dialect::GPT_5_6),
-            ("gpt-5.6-sol", &dialect::GPT_5_6),
-            ("gpt-5.5", &dialect::CODING_PLAN),
-            ("gpt-5.4", &dialect::CODING_PLAN),
-            ("gpt-5.4-mini", &dialect::CODING_PLAN),
-            ("gpt-5.2", &dialect::CODING_PLAN),
-        ];
-        const UNREVIEWED: &str = "new PLAN_MODELS entry needs an effort dialect decision";
-
-        for model_id in PLAN_MODELS {
-            let (_, expected) = EXPECTED
-                .iter()
-                .find(|(id, _)| id == model_id)
-                .unwrap_or_else(|| panic!("{UNREVIEWED}: {model_id}"));
-            assert_eq!(plan_dialect(model_id), *expected, "{model_id}");
-        }
     }
 
     #[test_case("gpt-5.3-codex")]
@@ -796,7 +729,7 @@ mod tests {
             &mut body,
             ThinkingConfig::Off,
             &model,
-            plan_dialect(&model.id),
+            responses_dialect(&model.id).unwrap(),
         );
         assert!(body.get("reasoning").is_none());
     }
@@ -831,6 +764,7 @@ mod tests {
     }"#;
 
     const ACCOUNT_ID: &str = "account-a";
+    const LISTED_PLAN_MODEL: &str = "gpt-5.5";
     const OTHER_ACCOUNT_ID: &str = "account-b";
 
     fn plan_auth(oauth: bool, account_id: Option<&str>) -> ResolvedAuth {
@@ -900,6 +834,22 @@ mod tests {
         assert_eq!(plan_info(&models[0]).supports_fast, expected);
     }
 
+    /// A zero would become the session's window and compact every turn, so it
+    /// counts as undeclared and `adjust_model` falls back to the plan window.
+    #[test_case(json!(300_000), Some(300_000) ; "declared")]
+    #[test_case(json!(0), None ; "zero_is_undeclared")]
+    #[test_case(Value::Null, None ; "null_is_undeclared")]
+    fn plan_models_parse_context_window(window: Value, expected: Option<u32>) {
+        let model = json!({
+            "slug": "gpt-7-nova",
+            "visibility": LISTED_VISIBILITY,
+            "context_window": window,
+        });
+        let response = json!({"models": [model]}).to_string();
+        let models = parse_plan_models(&response, Some(ACCOUNT_ID)).unwrap();
+        assert_eq!(models[0].context_window, expected);
+    }
+
     fn plan_model_info(supports_fast: bool) -> PlanModelInfo {
         PlanModelInfo {
             efforts: vec![Effort::High],
@@ -908,6 +858,26 @@ mod tests {
             supports_fast,
             account_id: Some(ACCOUNT_ID.into()),
         }
+    }
+
+    #[test_case("discovered-thinking-model" ; "opaque_id")]
+    #[test_case("gpt-4.5-unlisted" ; "gpt_id_on_chat_completions_by_default")]
+    fn discovered_responses_routes_ignore_native_fields(model_id: &str) {
+        let mut model = Model::from_spec(&format!("{}/{model_id}", CONFIG.slug)).unwrap();
+        model.thinking_fields = Some(Box::new(
+            serde_json::from_value(json!({"adaptive": {"enable_thinking": true}})).unwrap(),
+        ));
+        assert!(model.effective_thinking_fields().is_some());
+        model_registry::set_known_models(
+            &CONFIG.slug,
+            vec![ModelInfo {
+                id: model_id.into(),
+                provider_info: Some(Arc::new(plan_model_info(false))),
+                ..ModelInfo::default()
+            }],
+        );
+        assert!(model.effective_thinking_fields().is_none());
+        assert!(!model.thinking_options().is_empty());
     }
 
     #[test_case(true, Some(ACCOUNT_ID), None, false, FastSupport::Pending ; "oauth_waits_for_discovery")]
@@ -947,7 +917,7 @@ mod tests {
             FastSupport::Pending
         );
         model_registry::set_known_models(provider, models);
-        let info = model_registry::provider_info::<PlanModelInfo>(provider, PLAN_MODELS[0]);
+        let info = model_registry::provider_info::<PlanModelInfo>(provider, LISTED_PLAN_MODEL);
         assert_eq!(
             supports_plan_fast(
                 Some(&auth),
@@ -1006,14 +976,22 @@ mod tests {
         let opts = RequestOptions {
             thinking: ThinkingConfig::Adaptive,
             fast,
+            ..Default::default()
         };
         assert_eq!(opts.clamped(&model).fast, expected);
-        let mut body = responses::build_body(&model, &[], "", &json!([]));
+        let mut body = responses::build_body(
+            &model,
+            &[],
+            "",
+            &json!([]),
+            false,
+            responses::SystemChannel::DeveloperMessage,
+        );
         responses::apply_responses_reasoning(
             &mut body,
             opts.thinking,
             &model,
-            plan_dialect(&model.id),
+            responses_dialect(&model.id).unwrap(),
         );
         let standard = body.clone();
         apply_plan_fast(&mut body, fast, &auth, Some(&info));
@@ -1032,16 +1010,10 @@ mod tests {
         let expected = oauth.then_some(session.as_str());
         let mut auth = plan_auth(oauth, Some(ACCOUNT_ID));
         let mut body = json!({});
-        apply_session_affinity(&mut body, &mut auth, &session);
+        apply_session_affinity(&mut body, &mut auth, &session).unwrap();
         assert_eq!(body[PROMPT_CACHE_KEY_FIELD].as_str(), expected);
         for header in SESSION_AFFINITY_HEADERS {
-            let values: Vec<&str> = auth
-                .headers
-                .iter()
-                .filter(|(name, _)| name == header)
-                .map(|(_, value)| value.as_str())
-                .collect();
-            assert_eq!(values, Vec::from_iter(expected), "{header}");
+            assert_eq!(auth.header(header), expected, "{header}");
         }
     }
 

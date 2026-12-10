@@ -2,8 +2,12 @@
 //! gates both `describe` text and the handler's fn-map, so what the model
 //! sees is exactly what the interpreter can call.
 
+use maki_lua::test_support::wait_next;
 use std::collections::HashMap;
+use std::iter;
 use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::unbounded_channel;
 
 use maki_agent::AgentMode;
 use maki_agent::mcp::test_support::stub_session;
@@ -13,6 +17,7 @@ use maki_agent::tools::{
 };
 use maki_config::{PluginFileConfig, PluginsConfig};
 use maki_lua::PluginHost;
+use maki_lua::test_support::runtime;
 
 const CODE_EXECUTION_SRC: &str = include_str!("../../plugins/code_execution/init.lua");
 
@@ -20,6 +25,11 @@ const ECHO_PREFIX: &str = "echo:";
 const FAIL_MSG: &str = "fixture blew up";
 const ERROR_PREFIX: &str = "[ERROR] ";
 const GATHER_HINT_SUBSTR: &str = "`gather(...)` keeps the other results";
+const TOOLS_MODULE_HINT_SUBSTR: &str = "There is no `tools` module";
+const ASYNCIO_HINT_SUBSTR: &str = "asyncio here has only";
+const MISSING_MODULE_HINT_SUBSTR: &str = "only part of the stdlib";
+const METHOD_VALUE_HINT_SUBSTR: &str = "not passed as a value";
+const PATHLIB_NAME: &str = "leaf.txt";
 const TASK_PREFIX: &str = "task:";
 const WORKFLOW_NOTE_SUBSTR: &str = "Workflow mode: orchestrate subagents";
 const WF_TASK_GATED_LINE: &str = "Not callable: wf_task";
@@ -63,6 +73,10 @@ const REWRITING_READ_HOOK: &str = concat!(
 const WILDCARD_INPUT_HOOK: &str =
     r#"maki.api.set_slot("tool.*.input", function(prev, input) return input end)"#;
 const NO_POLICY: &str = "";
+const LIST_HOOK: &str =
+    r#"maki.api.set_slot("tool.list.input", function(prev, input) return input end)"#;
+const RUNTIME_ERROR: &str = "RuntimeError";
+const MADE_DIR: &str = "made/deep";
 const OPEN_APPEND_REFUSED: &str = "write tool has no append option";
 const WRITE_WITHOUT_APPEND: &str = r#"maki.api.register_tool({
     name = "write",
@@ -168,16 +182,20 @@ fn describe(
     audience: ToolAudience,
     workflow: bool,
 ) -> String {
-    reg.get(CODE_EXECUTION)
+    let asked = reg
+        .get(CODE_EXECUTION)
         .expect("code_execution registered")
         .tool
-        .description(&DescriptionContext {
+        .describe(&DescriptionContext {
             filter,
             audience,
             workflow,
             mcp: false,
         })
-        .into_owned()
+        .expect("code_execution asks its plugin");
+    runtime()
+        .block_on(asked)
+        .expect("the plugin describes code_execution")
 }
 
 fn run_tool(
@@ -188,7 +206,8 @@ fn run_tool(
 ) -> Result<String, String> {
     let entry = reg.get(name).unwrap_or_else(|| panic!("{name} registered"));
     let inv = entry.tool.parse(&input).expect("parse failed");
-    smol::block_on(async { inv.execute(ctx).await })
+    runtime()
+        .block_on(inv.execute(ctx))
         .output
         .map(|out| match out {
             maki_agent::ToolOutput::Plain(s) => s.text,
@@ -398,6 +417,30 @@ fn open_for_writing_is_refused_where_the_write_tool_is(shape: fn(&mut ToolContex
     assert_eq!(content, OPEN_ORIGINAL);
 }
 
+/// Loud on purpose, since `os.path.exists` would turn an `OSError` into False.
+/// mkdir looks before it creates, so it needs the list tool too.
+#[test_case::test_case("os.path.exists(path)", LIST_HOOK, &[] ; "list_tool_hooked")]
+#[test_case::test_case("os.path.exists(path)", NO_POLICY, &["list"] ; "list_tool_disabled")]
+#[test_case::test_case("os.makedirs(path + '.d', exist_ok=True)", NO_POLICY, &["list"] ; "mkdir_with_list_tool_disabled")]
+fn os_metadata_is_refused_where_the_list_tool_is(code: &str, policy: &str, disabled: &[&str]) {
+    let (out, _) = run_on_file(code, policy, |_| {}, disabled);
+    let err = out.expect_err("the query must be refused");
+    assert!(err.contains(RUNTIME_ERROR), "got: {err}");
+}
+
+/// `build_mode` also proves metadata is served, as a refused `isdir` would raise.
+#[test_case::test_case(|_| {}, true ; "build_mode")]
+#[test_case::test_case(|ctx| ctx.mode = AgentMode::Plan(PLAN_FILE.into()), false ; "plan_mode_blocks_the_write_tool")]
+#[test_case::test_case(|ctx| ctx.audience = ToolAudience::RESEARCH_SUB, false ; "write_tool_not_callable")]
+fn os_makedirs_goes_where_the_write_tool_would(shape: fn(&mut ToolContext), made: bool) {
+    let code = format!(
+        "target = os.path.join(os.path.dirname(path), '{MADE_DIR}')\ntry:\n    os.makedirs(target)\nexcept OSError:\n    pass\nos.path.isdir(target)"
+    );
+    let (out, _) = run_on_file(&code, NO_POLICY, shape, &[]);
+    let out = out.expect("a refused mkdir raises OSError, which the script catches");
+    assert!(out.contains(&format!("return: {made}")), "got: {out}");
+}
+
 /// Only a failed tool call belongs in the results. The script's own mistake
 /// must stop the run instead of hiding as an `[ERROR]` entry.
 #[test]
@@ -419,6 +462,53 @@ fn failed_call_error_names_the_tool_and_hints_only_for_asyncio_gather(code: &str
         "got: {err}"
     );
     assert_eq!(err.contains(GATHER_HINT_SUBSTR), hint, "got: {err}");
+}
+
+#[test_case::test_case("import tools", TOOLS_MODULE_HINT_SUBSTR ; "import_tools")]
+#[test_case::test_case("await tools.interp_echo(msg='hi')", TOOLS_MODULE_HINT_SUBSTR ; "tools_attribute")]
+#[test_case::test_case("await asyncio.wait_for(interp_echo(msg='hi'), 1)", ASYNCIO_HINT_SUBSTR ; "missing_asyncio_api")]
+#[test_case::test_case("from asyncio import wait_for", ASYNCIO_HINT_SUBSTR ; "from_asyncio_import")]
+#[test_case::test_case("import html", MISSING_MODULE_HINT_SUBSTR ; "missing_stdlib_module")]
+#[test_case::test_case("asyncio.wait_for(\"No module named 'tools'\")", ASYNCIO_HINT_SUBSTR ; "source_preview_does_not_match")]
+#[test_case::test_case("d = {'a': 1}\nmax(d, key=d.get)", METHOD_VALUE_HINT_SUBSTR ; "bound_method_as_a_value")]
+#[test_case::test_case("list(map(str.upper, ['a']))", METHOD_VALUE_HINT_SUBSTR ; "method_taken_from_a_type")]
+fn a_known_sandbox_mistake_gets_its_hint(code: &str, hint: &str) {
+    let err = run_code(code).expect_err("the mistake must raise");
+    assert!(err.contains(hint), "got: {err}");
+    for other in [
+        TOOLS_MODULE_HINT_SUBSTR,
+        ASYNCIO_HINT_SUBSTR,
+        MISSING_MODULE_HINT_SUBSTR,
+        METHOD_VALUE_HINT_SUBSTR,
+    ] {
+        assert_eq!(err.contains(other), other == hint, "got: {err}");
+    }
+}
+
+#[test_case::test_case("raise ValueError(\"boom\\nNameError: name 'tools' is not defined\")" ; "tools_name_error")]
+#[test_case::test_case("raise ValueError(\"boom\\nAttributeError: module 'asyncio' has no attribute 'timeout'\")" ; "asyncio_attribute_error")]
+fn an_error_quoted_in_a_longer_message_gets_no_hint(code: &str) {
+    let err = run_code(code).expect_err("the script raises");
+    assert!(!err.contains(TOOLS_MODULE_HINT_SUBSTR), "got: {err}");
+    assert!(!err.contains(ASYNCIO_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case("class Row:\n    pass\nRow().missing" ; "attribute_of_a_script_class")]
+#[test_case::test_case("str.upper('a')" ; "method_that_is_called")]
+#[test_case::test_case("str.upper ('a')" ; "called_with_a_space_before_the_paren")]
+#[test_case::test_case("str.upper('a')\nstr.uppercase" ; "longer_name_with_the_same_start")]
+#[test_case::test_case("'a'.stdout" ; "field_that_does_not_exist")]
+#[test_case::test_case("d = {'name': 1}\nd.name" ; "json_key_read_as_a_field")]
+fn a_missing_attribute_that_is_no_method_value_gets_no_method_hint(code: &str) {
+    let err = run_code(code).expect_err("the script raises");
+    assert!(!err.contains(METHOD_VALUE_HINT_SUBSTR), "got: {err}");
+}
+
+#[test]
+fn pathlib_is_preloaded() {
+    let out = run_code(&format!("print(pathlib.Path('dir/{PATHLIB_NAME}').name)"))
+        .expect("pathlib must work without an import");
+    assert!(out.contains(PATHLIB_NAME), "got: {out}");
 }
 
 /// The model counts lines in the code it wrote, so the preamble it never sees
@@ -517,8 +607,8 @@ const MAX_SCRIPT_LINES: usize = 2000;
 const EXPAND_NOTICE: &str = "click to expand";
 const DIVIDER_LINE: &str = "──────";
 
-fn event_ctx(reg: &Arc<ToolRegistry>) -> (ToolContext, flume::Receiver<maki_agent::Envelope>) {
-    let (tx, rx) = flume::unbounded::<maki_agent::Envelope>();
+fn event_ctx(reg: &Arc<ToolRegistry>) -> (ToolContext, UnboundedReceiver<maki_agent::Envelope>) {
+    let (tx, rx) = unbounded_channel::<maki_agent::Envelope>();
     let event_tx = maki_agent::EventSender::new(tx, 0);
     let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
         &AgentMode::Build,
@@ -540,10 +630,9 @@ fn parse_code(reg: &ToolRegistry, code: &str) -> Box<dyn maki_agent::tools::Tool
 fn start_preview_text(code: &str) -> String {
     let (reg, _host) = setup();
     let inv = parse_code(&reg, code);
-    let (ctx, rx) = event_ctx(&reg);
-    smol::block_on(inv.start(&ctx));
-    let body = rx
-        .drain()
+    let (ctx, mut rx) = event_ctx(&reg);
+    runtime().block_on(inv.start(&ctx));
+    let body = iter::from_fn(|| rx.try_recv().ok())
         .find_map(|env| match env.event {
             maki_agent::AgentEvent::LiveToolBuf { id, body } if id == SCRIPT_TOOL_ID => Some(body),
             _ => None,
@@ -586,8 +675,8 @@ fn start_preview_caps_script_at_max_lines(total: usize, truncated: bool) {
 /// The async highlight task may snapshot mid-run, but the reply's
 /// `LiveToolBuf` and final `ToolSnapshot` always come after it, so the last
 /// body event holds the final content whatever the highlight timing.
-fn final_body_text(rx: &flume::Receiver<maki_agent::Envelope>) -> String {
-    rx.drain()
+fn final_body_text(rx: &mut UnboundedReceiver<maki_agent::Envelope>) -> String {
+    iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|env| match env.event {
             maki_agent::AgentEvent::ToolSnapshot { id, snapshot, .. } if id == SCRIPT_TOOL_ID => {
                 Some(snapshot.text())
@@ -606,11 +695,12 @@ fn final_body_text(rx: &flume::Receiver<maki_agent::Envelope>) -> String {
 fn handler_renders_script_when_start_never_ran() {
     let (reg, _host) = setup();
     let inv = parse_code(&reg, "print('hi')");
-    let (ctx, rx) = event_ctx(&reg);
-    smol::block_on(inv.execute(&ctx))
+    let (ctx, mut rx) = event_ctx(&reg);
+    runtime()
+        .block_on(inv.execute(&ctx))
         .output
         .expect("execute ok");
-    let text = final_body_text(&rx);
+    let text = final_body_text(&mut rx);
     assert!(text.contains("1 print('hi')"), "script section: {text}");
     assert!(text.contains("\nhi"), "interpreter output below: {text}");
 }
@@ -633,19 +723,21 @@ fn start_preview_renders_single_line(code: &str) {
 fn handler_error_keeps_script_and_drops_waiting_notice() {
     let (reg, _host) = setup();
     let inv = parse_code(&reg, "print(boom_undefined)");
-    let (ctx, rx) = event_ctx(&reg);
-    let err = smol::block_on(inv.execute(&ctx))
+    let (ctx, mut rx) = event_ctx(&reg);
+    let err = runtime()
+        .block_on(inv.execute(&ctx))
         .output
         .expect_err("undefined name must error");
-    let text = final_body_text(&rx);
+    let text = final_body_text(&mut rx);
 
     assert!(
         text.contains("1 print(boom_undefined)"),
         "script header must survive the error path: {text}"
     );
+    let exception = err.trim_end().lines().last().unwrap();
     assert!(
-        text.contains(err.trim_end()),
-        "error must render below the script, err: {err:?}, body: {text}"
+        text.contains(exception),
+        "exception line must render below the script, err: {err:?}, body: {text}"
     );
     assert!(
         !text.contains("Waiting for output"),
@@ -656,7 +748,7 @@ fn handler_error_keeps_script_and_drops_waiting_notice() {
 fn restore_lines_with(code: &str, output: &str, is_error: bool, clicks: Vec<usize>) -> Vec<String> {
     let (_reg, host) = setup();
     let eh = host.event_handle();
-    let (tx, rx) = flume::unbounded::<maki_agent::Envelope>();
+    let (tx, mut rx) = unbounded_channel::<maki_agent::Envelope>();
     eh.request_restore(
         maki_lua::RestoreItem {
             tool: Arc::from("code_execution"),
@@ -675,8 +767,7 @@ fn restore_lines_with(code: &str, output: &str, is_error: bool, clicks: Vec<usiz
         maki_agent::EventSender::new(tx, 0),
     );
     let snapshot = loop {
-        let env = rx
-            .recv_timeout(std::time::Duration::from_secs(60))
+        let env = wait_next(&mut rx, std::time::Duration::from_secs(60))
             .expect("restore must emit a snapshot");
         if let maki_agent::AgentEvent::ToolSnapshot { id, snapshot, .. } = env.event
             && id == SCRIPT_TOOL_ID

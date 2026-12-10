@@ -2,6 +2,7 @@
 name = "maki-lua-macro"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lib]
 proc-macro = true
@@ -10,3 +11,6 @@ proc-macro = true
 syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
+
+[lints]
+workspace = true

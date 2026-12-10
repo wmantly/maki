@@ -5,8 +5,18 @@ local color = require("maki.color")
 local output_limits = require("maki.output_limits")
 
 local NO_MATCHES = "No files found"
+local COUNT_TOTAL = "%d %s in %d %s"
+local COUNT_LINE = "%s: %d"
+local LIMIT_NOTE = "[limit of %d reached, %d more %s from %d %s not shown]"
+local CUT_NOTE =
+  "[%d %s cut at %d bytes, the `...` at the end is not in the file. Use read with limit=1 on a line for more of it]"
+local MIN_PER_CALL_LIMIT = 1
 local MAX_PER_CALL_LIMIT = 1000
 local DIM_FACTOR = 0.3
+
+local function plural(n, word)
+  return n == 1 and word or word .. "s"
+end
 
 local opts = maki.api.register_options(output_limits.extend({
   search_result_limit = {
@@ -14,7 +24,7 @@ local opts = maki.api.register_options(output_limits.extend({
     min = 10,
     desc = "Max match groups per search. A call's `limit` param overrides it.",
   },
-  max_line_bytes = { default = 500, min = 80, desc = "Skip lines longer than this many bytes." },
+  max_line_bytes = { default = 500, min = 80, desc = "Truncate lines the model sees at this many bytes." },
 }))
 
 local function has_context(groups)
@@ -24,6 +34,20 @@ local function has_context(groups)
     end
   end
   return false
+end
+
+local function count_cut_lines(entries)
+  local cut = 0
+  for _, entry in ipairs(entries) do
+    for _, group in ipairs(entry.groups) do
+      for _, line in ipairs(group.lines) do
+        if line.cut then
+          cut = cut + 1
+        end
+      end
+    end
+  end
+  return cut
 end
 
 local function format_llm_output(entries)
@@ -47,6 +71,17 @@ local function format_llm_output(entries)
   return table.concat(parts, "\n")
 end
 
+local function format_counts(counts)
+  local total = 0
+  local parts = { "" }
+  for _, file in ipairs(counts) do
+    total = total + file.matches
+    parts[#parts + 1] = COUNT_LINE:format(file.path, file.matches)
+  end
+  parts[1] = COUNT_TOTAL:format(total, plural(total, "matching line"), #counts, plural(#counts, "file"))
+  return table.concat(parts, "\n"), parts[1]
+end
+
 local function count_matches(entries)
   local matches = 0
   for _, entry in ipairs(entries) do
@@ -58,13 +93,12 @@ local function count_matches(entries)
       end
     end
   end
-  local f = #entries == 1 and "file" or "files"
-  return string.format("%d matches in %d %s", matches, #entries, f)
+  return string.format("%d matches in %d %s", matches, #entries, plural(#entries, "file"))
 end
 
 local function grep_view_opts(ctx)
   local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.grep) or 10, keep = "head" }
+  return { max_lines = (tol and tol.grep) or 3, keep = "head" }
 end
 
 local function dim_spans(spans)
@@ -194,6 +228,7 @@ maki.api.register_prompt_hint({
 
 maki.api.register_tool({
   name = "grep",
+  permission = "fs_read",
   kind = "search",
   description = [[Search file contents using regex.
 
@@ -210,12 +245,17 @@ maki.api.register_tool({
       path = { type = "string", description = "Directory to search in (default: cwd)" },
       include = {
         type = "string",
-        description = "File glob filter (e.g. *.c)",
+        description = "File glob filter (e.g. *.c, or !**/tests/** to leave files out)",
         alias = "glob",
+      },
+      exclude = {
+        type = "string",
+        description = "Regex; skip matching lines that also match it (e.g. ^\\s*//)",
       },
       context_before = { type = "integer", description = "Context lines before match" },
       context_after = { type = "integer", description = "Context lines after match" },
       limit = { type = "integer", description = "Max match groups to return" },
+      count = { type = "boolean", description = "Return how many lines match in each file instead of the lines" },
     },
   },
 
@@ -250,13 +290,27 @@ maki.api.register_tool({
 
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 
-    local limit = math.min(input.limit or opts.search_result_limit, MAX_PER_CALL_LIMIT)
+    if input.count then
+      local counts, count_err =
+        maki.fs.grep_count(pattern, { path = input.path, include = input.include, exclude = input.exclude })
+      if not counts then
+        return { llm_output = "error: " .. tostring(count_err), is_error = true }
+      end
+      if #counts == 0 then
+        return { llm_output = NO_MATCHES }
+      end
+      local llm_output, total = format_counts(counts)
+      return { llm_output = truncate(llm_output, max_lines, max_bytes), annotation = total }
+    end
 
-    local max_line_bytes = opts.max_line_bytes
+    local limit = math.max(MIN_PER_CALL_LIMIT, math.min(input.limit or opts.search_result_limit, MAX_PER_CALL_LIMIT))
 
-    local entries, err = maki.fs.grep(pattern, {
+    local max_line_bytes = output_limits.line_bytes(opts, ctx)
+
+    local entries, err, omitted = maki.fs.grep(pattern, {
       path = input.path,
       include = input.include,
+      exclude = input.exclude,
       context_before = input.context_before or 0,
       context_after = input.context_after or 0,
       limit = limit,
@@ -277,6 +331,15 @@ maki.api.register_tool({
 
     local llm_output = format_llm_output(entries)
     llm_output = truncate(llm_output, max_lines, max_bytes)
+    local cut = count_cut_lines(entries)
+    if cut > 0 then
+      llm_output = llm_output .. "\n\n" .. CUT_NOTE:format(cut, plural(cut, "line"), max_line_bytes)
+    end
+    if omitted then
+      local groups, files = omitted.groups, omitted.files
+      local note = string.format(LIMIT_NOTE, limit, groups, plural(groups, "match group"), files, plural(files, "file"))
+      llm_output = llm_output .. "\n\n" .. note
+    end
 
     return {
       llm_output = llm_output,

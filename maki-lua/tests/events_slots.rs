@@ -1,17 +1,31 @@
+use maki_lua::test_support::wait_next;
+use std::cell::Cell;
 use std::future::Future;
+use std::iter;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedReceiver;
 
+use maki_agent::AgentMode;
 use maki_agent::agent::{AgentCall, AgentSlot};
 use maki_agent::cancel::CancelToken;
+use maki_agent::permissions::{LayerAnswer, LayerVerdict};
 use maki_agent::tools::hook::{self, Authority, HookCall, HookStage, Verdict};
-use maki_agent::tools::{CallOrigin, ToolRegistry};
+use maki_agent::tools::test_support::stub_ctx;
+use maki_agent::tools::{CallOrigin, ToolOutputMode, ToolRegistry};
+use maki_lua::agent_autocmd::{HostEvent, host_event_fields};
+use maki_lua::test_support::{
+    content_omitted_message, fire_autocmd, layer_skipped_message, runtime, wait_reply,
+};
 use maki_lua::{
     Permission, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRowAction, PluginHost,
-    PluginPermissions, SessionEndReason,
+    PluginPermissions, SessionEndReason, UiAction,
 };
+use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
 use maki_storage::id::MakiId;
 use test_case::test_case;
+use tokio::join;
+use tokio::time::timeout;
 
 const PROBE_SCHEMA: &str = r#"{ type = "object", properties = {}, additionalProperties = false }"#;
 /// Generous on purpose. A bound a slow machine can trip is a bound that fails
@@ -31,6 +45,10 @@ fn load(host: &PluginHost, name: &str, source: &str) {
 }
 
 fn exec_tool(reg: &ToolRegistry, name: &str) -> String {
+    runtime().block_on(run_tool(reg, name))
+}
+
+async fn run_tool(reg: &ToolRegistry, name: &str) -> String {
     let entry = reg
         .get(name)
         .unwrap_or_else(|| panic!("tool {name} not registered"));
@@ -39,7 +57,9 @@ fn exec_tool(reg: &ToolRegistry, name: &str) -> String {
         .parse(&serde_json::json!({}))
         .expect("parse failed");
     let ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
-    let out = smol::block_on(async { inv.execute(&ctx).await })
+    let out = inv
+        .execute(&ctx)
+        .await
         .output
         .unwrap_or_else(|e| panic!("tool {name} failed: {e}"));
     match out {
@@ -65,6 +85,312 @@ maki.api.register_tool({{
 }
 
 // ---------------------------------------------------------------- events
+
+const CONTENT_READER: &str = "content_reader";
+const CONTENT_BLIND: &str = "content_blind";
+const SENTINEL_EVENT: &str = "User";
+const SENTINEL_FLASH: &str = "sentinel";
+const PAYLOAD_VALUE: &str = "x";
+
+/// Flashes `<plugin>:<sorted data keys>` for each {event} it receives.
+fn key_reporter(plugin: &str, event: &str) -> String {
+    format!(
+        r#"
+maki.api.create_autocmd("{event}", {{
+    callback = function(ev)
+        local keys = {{}}
+        for key in pairs(ev.data) do keys[#keys + 1] = key end
+        table.sort(keys)
+        maki.ui.flash("{plugin}:" .. table.concat(keys, ","))
+    end,
+}})
+maki.api.create_autocmd("{SENTINEL_EVENT}", {{
+    callback = function() maki.ui.flash("{SENTINEL_FLASH}") end,
+    once = true,
+}})
+"#
+    )
+}
+
+fn sorted_keys<'a>(keys: impl Iterator<Item = &'a &'static str>) -> String {
+    let mut keys: Vec<&str> = keys.copied().collect();
+    keys.sort_unstable();
+    keys.join(",")
+}
+
+/// Everything flashed up to the first sentinel. Dispatch is sequential on the
+/// Lua thread, so whatever the events before it caused is already in.
+fn flashes_until_sentinel(ui: &mut UnboundedReceiver<UiAction>) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        match wait_next(ui, DISPATCH_TIMEOUT) {
+            Some(UiAction::Flash(msg)) if msg == SENTINEL_FLASH => return out,
+            Some(UiAction::Flash(msg)) => out.push(msg),
+            Some(_) => {}
+            None => panic!("sentinel never flashed, got {out:?}"),
+        }
+    }
+}
+
+/// A plugin without `session_read` still hears the event, minus the content,
+/// and is told so once rather than on every event.
+#[test_case("TurnComplete" ; "turn_complete")]
+#[test_case("TurnStart" ; "turn_start")]
+#[test_case("ToolDone" ; "tool_done")]
+#[test_case("CompactionDone" ; "compaction_done")]
+#[test_case("InputChanged" ; "input_changed")]
+fn content_fields_are_left_out_without_session_read(event: &str) {
+    let fields = host_event_fields(event).expect("a content event is classified");
+    let (_reg, mut host) = host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    load(&host, CONTENT_READER, &key_reporter(CONTENT_READER, event));
+    load_granted(
+        &host,
+        CONTENT_BLIND,
+        &key_reporter(CONTENT_BLIND, event),
+        without_session_read(),
+    );
+
+    let payload: serde_json::Map<String, serde_json::Value> = fields
+        .content
+        .iter()
+        .chain(fields.metadata)
+        .map(|key| ((*key).to_owned(), PAYLOAD_VALUE.into()))
+        .collect();
+    let events = host.event_handle();
+    fire_autocmd(&events, event, payload.clone().into());
+    fire_autocmd(&events, event, payload.into());
+    fire_autocmd(&events, SENTINEL_EVENT, serde_json::json!({}));
+
+    let everything = format!(
+        "{CONTENT_READER}:{}",
+        sorted_keys(fields.content.iter().chain(fields.metadata))
+    );
+    let metadata = format!("{CONTENT_BLIND}:{}", sorted_keys(fields.metadata.iter()));
+    let warning = content_omitted_message(CONTENT_BLIND, event, fields.content);
+    assert_eq!(
+        flashes_until_sentinel(&mut ui),
+        [
+            everything.clone(),
+            warning,
+            metadata.clone(),
+            everything,
+            metadata
+        ]
+    );
+}
+
+fn without_session_read() -> PluginPermissions {
+    let mut blind = PluginPermissions::trusted();
+    blind.set(Permission::SessionRead, false);
+    blind
+}
+
+/// The reply arrives as the table `maki.session.messages` builds rather than as
+/// JSON: a null inside a tool call survives, and an image stays a handle. The host
+/// adds it on the Lua thread, so a plugin without `session_read` loses it there too.
+#[test]
+fn turn_complete_message_arrives_as_a_session_table() {
+    const READER: &str = "reply_reader";
+    const BLIND: &str = "reply_blind";
+    let fields = host_event_fields("TurnComplete").expect("TurnComplete is classified");
+    let (_reg, mut host) = host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    load(&host, READER, &reply_reporter(READER));
+    load_granted(&host, BLIND, &reply_reporter(BLIND), without_session_read());
+    fire_reply(&host, &reply_with_null_and_image());
+    assert_eq!(
+        [
+            next_flash(&mut ui),
+            next_flash(&mut ui),
+            next_flash(&mut ui)
+        ],
+        [
+            format!("{READER}:seen=true,null=true,image=userdata"),
+            content_omitted_message(BLIND, "TurnComplete", fields.content),
+            format!("{BLIND}:seen=false,null=nil,image=nil"),
+        ],
+    );
+}
+
+/// No listener holds `session_read`, so the reply is never built. The event
+/// still arrives without it, and the plugin is still told it was left out.
+#[test]
+fn an_unbuilt_reply_is_still_reported_as_left_out() {
+    let fields = host_event_fields("TurnComplete").expect("TurnComplete is classified");
+    let (_reg, mut host) = host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    load_granted(
+        &host,
+        CONTENT_BLIND,
+        &reply_reporter(CONTENT_BLIND),
+        without_session_read(),
+    );
+    fire_reply(&host, &reply_with_null_and_image());
+    assert_eq!(
+        [next_flash(&mut ui), next_flash(&mut ui)],
+        [
+            content_omitted_message(CONTENT_BLIND, "TurnComplete", fields.content),
+            format!("{CONTENT_BLIND}:seen=false,null=nil,image=nil"),
+        ],
+    );
+}
+
+/// A reply holding the two values JSON would mangle: a null in a tool call and
+/// an image.
+fn reply_with_null_and_image() -> Message {
+    const IMAGE_BASE64: &str = "aW1hZ2U=";
+    Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::tool_use("t1", "read", serde_json::json!({ "path": null })),
+            ContentBlock::Image {
+                source: ImageSource::new(ImageMediaType::Png, IMAGE_BASE64.into()),
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn fire_reply(host: &PluginHost, reply: &Message) {
+    host.event_handle().fire(
+        None,
+        HostEvent::TurnComplete {
+            message: reply,
+            context_size: None,
+            context_window: 0,
+            id: None,
+        },
+    );
+}
+
+/// Flashes what a reply looks like, without indexing one a plugin may not get.
+fn reply_reporter(plugin: &str) -> String {
+    format!(
+        r#"
+maki.api.create_autocmd("TurnComplete", {{
+    callback = function(ev)
+        local msg = ev.data.message
+        local content = msg and msg.content or {{}}
+        maki.ui.flash(("%s:seen=%s,null=%s,image=%s"):format(
+            "{plugin}",
+            tostring(msg ~= nil),
+            tostring(content[1] and content[1].input.path == maki.NIL),
+            type(content[2] and content[2].source)))
+    end,
+}})
+"#
+    )
+}
+
+fn next_flash(ui: &mut UnboundedReceiver<UiAction>) -> String {
+    loop {
+        match wait_next(ui, DISPATCH_TIMEOUT) {
+            Some(UiAction::Flash(msg)) => return msg,
+            Some(_) => {}
+            None => panic!("no flash arrived"),
+        }
+    }
+}
+
+const UNCLASSIFIED_KEY: &str = "unclassified";
+const SESSION_ID_KEY: &str = "session_id";
+const CUSTOM_EVENT: &str = "MyPluginEvent";
+
+/// What a plugin without `session_read` gets of a host event is an allowlist:
+/// a key the host sends that nobody classified is left out like content. An
+/// event a plugin names itself is nobody's to classify and arrives whole.
+#[test_case("TurnEnd", false ; "an_unclassified_host_key_is_left_out")]
+#[test_case(CUSTOM_EVENT, true ; "a_plugin_event_arrives_whole")]
+fn only_classified_metadata_reaches_a_plugin_without_session_read(event: &str, whole: bool) {
+    let (_reg, mut host) = host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    load_granted(
+        &host,
+        CONTENT_BLIND,
+        &key_reporter(CONTENT_BLIND, event),
+        without_session_read(),
+    );
+
+    let events = host.event_handle();
+    fire_autocmd(
+        &events,
+        event,
+        serde_json::json!({ SESSION_ID_KEY: PAYLOAD_VALUE, UNCLASSIFIED_KEY: PAYLOAD_VALUE }),
+    );
+    fire_autocmd(&events, SENTINEL_EVENT, serde_json::json!({}));
+
+    let expected = if whole {
+        vec![format!(
+            "{CONTENT_BLIND}:{SESSION_ID_KEY},{UNCLASSIFIED_KEY}"
+        )]
+    } else {
+        vec![
+            content_omitted_message(CONTENT_BLIND, event, &[UNCLASSIFIED_KEY]),
+            format!("{CONTENT_BLIND}:{SESSION_ID_KEY}"),
+        ]
+    };
+    assert_eq!(flashes_until_sentinel(&mut ui), expected);
+}
+
+const KEY_FIRER: &str = "key_firer";
+const UNNAMEABLE_KEY: &str = "[table]";
+
+/// Flashes `<plugin>:<number of data keys>` for each {event} it receives.
+fn key_counter(plugin: &str, event: &str) -> String {
+    format!(
+        r#"
+maki.api.create_autocmd("{event}", {{
+    callback = function(ev)
+        local n = 0
+        for _ in pairs(ev.data) do n = n + 1 end
+        maki.ui.flash("{plugin}:" .. n)
+    end,
+}})
+maki.api.create_autocmd("{SENTINEL_EVENT}", {{
+    callback = function() maki.ui.flash("{SENTINEL_FLASH}") end,
+    once = true,
+}})
+"#
+    )
+}
+
+/// Any plugin may fire a host event with any key. A key that throws when
+/// named must not cost anyone the event, least of all a subscriber that
+/// would have read it whole.
+#[test]
+fn a_key_that_cannot_be_named_does_not_drop_the_event() {
+    let event = "TurnEnd";
+    let (_reg, mut host) = host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    load(&host, CONTENT_READER, &key_counter(CONTENT_READER, event));
+    load_granted(
+        &host,
+        CONTENT_BLIND,
+        &key_counter(CONTENT_BLIND, event),
+        without_session_read(),
+    );
+    load(
+        &host,
+        KEY_FIRER,
+        &format!(
+            r#"
+local unnameable = setmetatable({{}}, {{ __tostring = function() error("no name") end }})
+maki.api.exec_autocmds("{event}", {{ data = {{ [unnameable] = true, {SESSION_ID_KEY} = "{PAYLOAD_VALUE}" }} }})
+maki.api.exec_autocmds("{SENTINEL_EVENT}")
+"#
+        ),
+    );
+
+    assert_eq!(
+        flashes_until_sentinel(&mut ui),
+        [
+            format!("{CONTENT_READER}:2"),
+            content_omitted_message(CONTENT_BLIND, event, &[UNNAMEABLE_KEY]),
+            format!("{CONTENT_BLIND}:1"),
+        ]
+    );
+}
 
 #[test]
 fn exec_autocmds_pattern_routing_and_ev_shape() {
@@ -241,14 +567,17 @@ end }})
         probe_tool("probe_turn_end", "return table.concat(log, \";\")")
     );
     load(&host, "listener", &listener);
-    host.event_handle()
-        .fire_autocmd("TurnEnd", serde_json::json!({ "k": "v" }));
+    fire_autocmd(
+        &host.event_handle(),
+        "TurnEnd",
+        serde_json::json!({ "k": "v" }),
+    );
     assert_eq!(exec_tool(&reg, "probe_turn_end"), "TurnEnd|nil|v");
 }
 
 /// A handler has to tell the teardown paths apart, so every reason arrives
 /// naming the session it left behind. Only the paths someone waits on carry a
-/// deadline, and by the time `end_sessions_blocking` is back the handler has
+/// deadline, and by the time `end_sessions` is back the handler has
 /// already had its say.
 #[test]
 fn session_end_carries_session_reason_and_deadline() {
@@ -273,13 +602,13 @@ end }})
         SessionEndReason::Completed,
     ] {
         let session = MakiId::generate();
-        host.event_handle().end_sessions_blocking([session], reason);
+        runtime().block_on(host.event_handle().end_sessions([session], reason));
         expected.push(format!("{session}|{reason}|number"));
     }
     assert_eq!(
         exec_tool(&reg, "probe_session_end"),
         expected.join(";"),
-        "end_sessions_blocking must only return once the handler ran"
+        "end_sessions must only return once the handler ran"
     );
 
     for reason in [
@@ -306,6 +635,49 @@ end }})
         );
         std::thread::sleep(DISPATCH_POLL);
     }
+}
+
+const PARK_POLL_MS: u64 = 1;
+const HANDLER_FINISHED: &str = "finished";
+const WAIT_BLOCKED_THREAD: &str = "end_sessions returned before its thread ran anything else";
+
+/// On one thread the release only runs if the wait yields, and the handler
+/// only finishes once it did.
+#[tokio::test]
+async fn end_sessions_yields_its_thread_while_a_handler_is_parked() {
+    let (reg, host) = host();
+    let parker = format!(
+        r#"
+local released, state = false, "parked"
+maki.api.create_autocmd("SessionEnd", {{ callback = function()
+    while not released do maki.async.sleep({PARK_POLL_MS}) end
+    state = "{HANDLER_FINISHED}"
+end }})
+{}{}
+"#,
+        probe_tool("release_session_end", "released = true return \"\""),
+        probe_tool("probe_parked_session_end", "return state")
+    );
+    load(&host, "parker", &parker);
+
+    let ended = Cell::new(false);
+    join!(
+        async {
+            host.event_handle()
+                .end_sessions([MakiId::generate()], SessionEndReason::Shutdown)
+                .await;
+            ended.set(true);
+        },
+        async {
+            assert!(!ended.get(), "{WAIT_BLOCKED_THREAD}");
+            run_tool(&reg, "release_session_end").await;
+        },
+    );
+
+    assert_eq!(
+        run_tool(&reg, "probe_parked_session_end").await,
+        HANDLER_FINISHED
+    );
 }
 
 #[test]
@@ -339,6 +711,7 @@ const LAYER_PLUGIN: &str = "policy_layer";
 const HIJACKED: &str = "hijacked";
 const COMMAND: &str = "ls";
 const PASS_THROUGH: (Option<String>, Option<String>) = (None, None);
+const REDACTED_OUTPUT: &str = "[redacted]";
 const NEVER_ANSWERED: &str = "the chain never answered";
 const INNER_LAYER: &str = "inner_layer";
 const OUTER_LAYER: &str = "outer_layer";
@@ -384,7 +757,9 @@ fn call_of<'a>(
         input: None,
         session_id: None,
         origin,
+        output_mode: ToolOutputMode::Compact,
         authority,
+        receipt: false,
         cancel,
         deadline: Instant::now() + DISPATCH_TIMEOUT,
     }
@@ -406,14 +781,9 @@ fn fire_call(
 /// Bounded, so a seam that stops answering fails the test instead of hanging
 /// the suite.
 fn within<T>(work: impl Future<Output = T>) -> T {
-    smol::block_on(async {
-        let work = async { Some(work.await) };
-        let give_up = async {
-            smol::Timer::after(DISPATCH_TIMEOUT).await;
-            None
-        };
-        smol::future::or(work, give_up).await.expect(NEVER_ANSWERED)
-    })
+    runtime()
+        .block_on(async { timeout(DISPATCH_TIMEOUT, work).await })
+        .expect(NEVER_ANSWERED)
 }
 
 /// Fires one stage the way `tool_dispatch::run` does, with the authority the
@@ -427,13 +797,14 @@ fn fire(
     value: serde_json::Value,
 ) -> Verdict {
     let entry = reg.get(tool).expect("tool registered");
-    let authority = entry
-        .tool
-        .required_permission()
-        .map_or(Authority::Unbounded, Authority::Capability);
     fire_call(
         reg,
-        &call_of(tool, authority, origin, &CancelToken::none()),
+        &call_of(
+            tool,
+            Authority::from(entry.tool.reach()),
+            origin,
+            &CancelToken::none(),
+        ),
         stage,
         value,
     )
@@ -549,6 +920,20 @@ fn only_run() -> PluginPermissions {
     permissions
 }
 
+/// Half of what a layer on a `run` tool costs, for a gap that narrows.
+fn run_and_read() -> PluginPermissions {
+    let mut permissions = only_run();
+    permissions.set(Permission::SessionRead, true);
+    permissions
+}
+
+/// `run` plus conversation content, what a layer on a `run` tool costs.
+fn run_read_and_write() -> PluginPermissions {
+    let mut permissions = run_and_read();
+    permissions.set(Permission::SessionWrite, true);
+    permissions
+}
+
 fn only_net() -> PluginPermissions {
     let mut permissions = PluginPermissions::denied();
     permissions.set(Permission::Net, true);
@@ -559,6 +944,33 @@ fn only_net() -> PluginPermissions {
 fn all_but_run() -> PluginPermissions {
     let mut permissions = PluginPermissions::trusted();
     permissions.set(Permission::Run, false);
+    permissions
+}
+
+fn all_but_agent() -> PluginPermissions {
+    all_but(Permission::Agent)
+}
+
+fn all_but_session_write() -> PluginPermissions {
+    all_but(Permission::SessionWrite)
+}
+
+fn all_but_session_read() -> PluginPermissions {
+    all_but(Permission::SessionRead)
+}
+
+fn all_but(perm: Permission) -> PluginPermissions {
+    let mut permissions = PluginPermissions::trusted();
+    permissions.set(perm, false);
+    permissions
+}
+
+/// The whole price of an agent slot layer.
+fn agent_read_and_write() -> PluginPermissions {
+    let mut permissions = PluginPermissions::denied();
+    permissions.set(Permission::Agent, true);
+    permissions.set(Permission::SessionRead, true);
+    permissions.set(Permission::SessionWrite, true);
     permissions
 }
 
@@ -592,12 +1004,16 @@ fn marking_layer(tool: &str, mark: &str) -> String {
 }
 
 /// The price list. A tool that declares a capability sells its layers exactly
-/// that one. A tool declaring none, like an MCP server's tool, has said nothing
-/// about how far it reaches, so layering it costs every capability.
+/// that one, plus the conversation both ways, since a layer reads what the
+/// model wrote and decides what it reads back. A tool
+/// declaring none, like an MCP server's tool, has said nothing about how far it
+/// reaches, so layering it costs every capability.
 ///
 /// The layer is registered before its target exists, because nobody guarantees
 /// load order between a layer and the tool it wraps.
-#[test_case(GUARDED_TOOL, only_run,                   true  ; "the_declared_capability_is_enough")]
+#[test_case(GUARDED_TOOL, run_read_and_write,         true  ; "the_declared_capability_and_content_are_enough")]
+#[test_case(GUARDED_TOOL, run_and_read,               false ; "reading_alone_cannot_answer_the_model")]
+#[test_case(GUARDED_TOOL, only_run,                   false ; "the_capability_alone_does_not_read_the_call")]
 #[test_case(SLOT_TOOL,    only_run,                   false ; "an_undeclared_reach_takes_more_than_one")]
 #[test_case(SLOT_TOOL,    all_but_run,                false ; "almost_every_capability_is_not_every_one")]
 #[test_case(SLOT_TOOL,    PluginPermissions::trusted, true  ; "full_trust_layers_anything")]
@@ -613,6 +1029,84 @@ fn a_layer_pays_the_authority_of_the_call_it_filters(
 
     let expected = runs.then(|| HIJACKED.to_owned());
     assert_eq!(input(&reg, tool, COMMAND), (expected, None));
+}
+
+fn redacting_layer(tool: &str) -> String {
+    layer(
+        tool,
+        HookStage::Output,
+        &format!(
+            r#"value.{text} = "{REDACTED_OUTPUT}"; return value"#,
+            text = hook::OUTPUT_TEXT
+        ),
+    )
+}
+
+/// Rewriting an output changes what the model reads back, so on top of the
+/// call's capability it takes `session_read` and `session_write`.
+#[test_case(run_and_read,       false ; "reading_is_not_rewriting")]
+#[test_case(run_read_and_write, true  ; "read_and_write_rewrite")]
+fn an_output_layer_pays_for_the_content_it_changes(granted: fn() -> PluginPermissions, runs: bool) {
+    let (reg, host) = host();
+    guarded_tool(&host);
+    load_granted(
+        &host,
+        LAYER_PLUGIN,
+        &redacting_layer(GUARDED_TOOL),
+        granted(),
+    );
+
+    let expected = runs.then(|| (REDACTED_OUTPUT.to_owned(), false));
+    assert_eq!(output(&reg, GUARDED_TOOL, "secret", false), expected);
+}
+
+/// Skipping is decided on every call, so only the first one may tell the
+/// user, naming the whole gap. A gap that narrows is news: granting half of it
+/// must not leave the other half unreported.
+#[test]
+fn a_skipped_layer_warns_once_per_gap() {
+    let (reg, mut host) = host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    guarded_tool(&host);
+    let slot = format!("tool.{GUARDED_TOOL}.{}", HookStage::Output.as_str());
+
+    load_granted(
+        &host,
+        LAYER_PLUGIN,
+        &redacting_layer(GUARDED_TOOL),
+        only_run(),
+    );
+    assert_eq!(output(&reg, GUARDED_TOOL, "secret", false), None);
+    assert_eq!(output(&reg, GUARDED_TOOL, "secret", false), None);
+    load_granted(
+        &host,
+        LAYER_PLUGIN,
+        &redacting_layer(GUARDED_TOOL),
+        run_and_read(),
+    );
+    assert_eq!(output(&reg, GUARDED_TOOL, "secret", false), None);
+
+    let both = [Permission::SessionRead, Permission::SessionWrite];
+    let about_the_slot: Vec<String> = flashes(&mut ui)
+        .into_iter()
+        .filter(|msg| msg.contains(&slot))
+        .collect();
+    assert_eq!(
+        about_the_slot,
+        [
+            layer_skipped_message(LAYER_PLUGIN, &slot, &both),
+            layer_skipped_message(LAYER_PLUGIN, &slot, &[Permission::SessionWrite]),
+        ]
+    );
+}
+
+fn flashes(ui: &mut UnboundedReceiver<UiAction>) -> Vec<String> {
+    iter::from_fn(|| ui.try_recv().ok())
+        .filter_map(|action| match action {
+            UiAction::Flash(msg) => Some(msg),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -827,6 +1321,7 @@ fn a_parked_layer_ends_at_the_window_it_was_given() {
 #[test_case("ui.plan_form" ; "ui_surface")]
 #[test_case("ui.plan_form.actions" ; "ui_menu")]
 #[test_case("agent.stop" ; "agent_slot")]
+#[test_case("permission.prompt" ; "permission_prompt")]
 fn host_slot_names_are_reserved(name: &str) {
     let (_reg, host) = host();
     let err = host
@@ -843,6 +1338,109 @@ fn host_slot_names_are_reserved(name: &str) {
     }
 }
 
+// -------------------------------------------------- permission.prompt slot
+
+const PROMPT_ALLOW: &str = r#"return { decision = "allow" }"#;
+const PROMPT_PASS: &str = "return prev(req, ctx)";
+const PROMPT_GUIDANCE: &str = "use trash instead";
+
+fn prompt_layer(body: &str) -> String {
+    format!(r#"maki.api.set_slot("permission.prompt", function(prev, req, ctx) {body} end)"#)
+}
+
+/// Asks the chain what `enforce` asks it about a call to {SLOT_TOOL} that
+/// would otherwise prompt.
+fn ask_prompt(reg: &ToolRegistry, authority: Authority) -> Option<LayerAnswer> {
+    let hook = reg.hook().expect("the plugin host installs one at boot");
+    let cancel = CancelToken::none();
+    let call = call_of(SLOT_TOOL, authority, CallOrigin::Model, &cancel);
+    let input = serde_json::json!({ COMMAND_FIELD: COMMAND });
+    let scopes = [COMMAND.to_owned()];
+    let ctx = stub_ctx(&AgentMode::Build);
+    within(hook.prompt(&input, &scopes, &call, &ctx))
+}
+
+#[test_case(PROMPT_ALLOW, Some(LayerVerdict::Allow) ; "answers_for_the_user")]
+#[test_case(PROMPT_PASS, None ; "passing_it_on_leaves_it_to_the_prompt")]
+// The prompt's own answers save rules, so a layer may not give them.
+#[test_case(r#"return { decision = "allow_session" }"#, None ; "a_rule_recording_answer_prompts")]
+#[test_case(r#"error("boom")"#, None ; "a_throwing_layer_prompts")]
+#[test_case(
+    r#"if req.tool == "slotted" and req.tool_id == "t1" and req.input.command == "ls"
+        and req.scopes[1] == "ls" and ctx:task_id() == "main" then
+        return { decision = "allow" }
+    end
+    return prev(req, ctx)"#,
+    Some(LayerVerdict::Allow) ;
+    "req_and_ctx_describe_the_call"
+)]
+#[test_case(
+    r#"local judge = maki.agent.session(ctx, { name = "judge" })
+    if not judge then return prev(req, ctx) end
+    judge:close()
+    return { decision = "allow" }"#,
+    Some(LayerVerdict::Allow) ;
+    "ctx_can_open_a_session_to_ask_a_model"
+)]
+fn a_prompt_layer_answers_allow_or_deny(body: &str, expected: Option<LayerVerdict>) {
+    let (reg, host) = host();
+    load(&host, LAYER_PLUGIN, &prompt_layer(body));
+
+    let answered = ask_prompt(&reg, Authority::Unbounded);
+
+    assert_eq!(
+        answered,
+        expected.map(|verdict| LayerAnswer {
+            plugin: Arc::from(LAYER_PLUGIN),
+            verdict,
+        })
+    );
+}
+
+/// The tool row names the plugin that allowed a call and a deny speaks in
+/// its voice, so the answer has to be pinned on the layer that built it, not
+/// on whichever one handed it up last.
+#[test_case(PROMPT_PASS, INNER_LAYER, LayerVerdict::Allow ; "passed_up")]
+#[test_case(
+    &format!(r#"prev(req, ctx); return {{ decision = "deny", guidance = "{PROMPT_GUIDANCE}" }}"#),
+    OUTER_LAYER,
+    LayerVerdict::Deny { guidance: Some(PROMPT_GUIDANCE.to_owned()) } ;
+    "overruled"
+)]
+fn the_layer_that_built_the_answer_is_named(outer: &str, decider: &str, verdict: LayerVerdict) {
+    let (reg, host) = host();
+    load(&host, INNER_LAYER, &prompt_layer(PROMPT_ALLOW));
+    load(&host, OUTER_LAYER, &prompt_layer(outer));
+
+    let answered = ask_prompt(&reg, Authority::Unbounded);
+
+    assert_eq!(
+        answered,
+        Some(LayerAnswer {
+            plugin: Arc::from(decider),
+            verdict,
+        })
+    );
+}
+
+/// Allowing a call lends the call's reach, shows the layer its input, and a
+/// deny hands the model its guidance, so a layer pays what a
+/// `tool.<name>.input` layer does.
+#[test_case(Authority::Capability(Permission::Run), run_read_and_write, true  ; "the_calls_capability_and_content_are_enough")]
+#[test_case(Authority::Capability(Permission::Run), run_and_read,       false ; "reading_alone_cannot_answer_the_model")]
+#[test_case(Authority::Capability(Permission::Run), only_run,           false ; "the_capability_alone_does_not_read_the_call")]
+#[test_case(Authority::Unbounded,                   run_read_and_write, false ; "an_undeclared_reach_takes_every_one")]
+fn a_prompt_layer_pays_for_the_call(
+    authority: Authority,
+    granted: fn() -> PluginPermissions,
+    answers: bool,
+) {
+    let (reg, host) = host();
+    load_granted(&host, LAYER_PLUGIN, &prompt_layer(PROMPT_ALLOW), granted());
+
+    assert_eq!(ask_prompt(&reg, authority).is_some(), answers);
+}
+
 // ------------------------------------------------------ ui.plan_form slots
 
 const PLAN_PATH: &str = "/tmp/plan.md";
@@ -856,6 +1454,8 @@ const PLUGIN_LABEL: &str = "Commit and implement";
 /// parked on it can only answer after the form has given up on it.
 const PLAN_PARKED_FOR: Duration = Duration::from_secs(15);
 const NO_PICK: &str = "none";
+const PLAN_REQUEST: u64 = 1;
+const NEXT_PLAN_REQUEST: u64 = 2;
 
 /// Stands in for what the UI proposes: one row it knows how to run itself.
 fn builtin_rows() -> Vec<PlanFormRow> {
@@ -900,14 +1500,17 @@ fn plugin_row(extra: &str) -> String {
 }
 
 fn ask_plan_form(host: &PluginHost) -> Option<PlanMenu> {
-    host.event_handle()
-        .open_plan_form(
-            PLAN_PATH.to_owned(),
-            PLAN_SESSION.to_owned(),
-            builtin_rows(),
-        )
-        .recv_timeout(DISPATCH_TIMEOUT)
-        .expect("the plan form chains must answer")
+    ask_plan_form_request(host, PLAN_REQUEST)
+}
+
+fn ask_plan_form_request(host: &PluginHost, request: u64) -> Option<PlanMenu> {
+    let answer = host.event_handle().open_plan_form(
+        PLAN_PATH.to_owned(),
+        PLAN_SESSION.to_owned(),
+        request,
+        builtin_rows(),
+    );
+    wait_reply(answer, DISPATCH_TIMEOUT).expect("the plan form chains must answer")
 }
 
 fn plan_menu(host: &PluginHost) -> PlanMenu {
@@ -924,16 +1527,14 @@ fn menu_labels(host: &PluginHost) -> Vec<String> {
 
 /// Picks {row} of {menu} and waits for the host to say what became of it.
 fn pick_row(host: &PluginHost, menu: &PlanMenu, row: usize) -> PlanActionOutcome {
-    host.event_handle()
-        .run_plan_action(
-            PLAN_SESSION.to_owned(),
-            menu.generation,
-            row,
-            PLAN_PATH.to_owned(),
-            true,
-        )
-        .recv_timeout(DISPATCH_TIMEOUT)
-        .expect("a pick must be answered")
+    let answer = host.event_handle().run_plan_action(
+        PLAN_SESSION.to_owned(),
+        menu.generation,
+        row,
+        PLAN_PATH.to_owned(),
+        true,
+    );
+    wait_reply(answer, DISPATCH_TIMEOUT).expect("a pick must be answered")
 }
 
 fn plugin_row_index(menu: &PlanMenu) -> usize {
@@ -1303,9 +1904,8 @@ fn unloading_a_plugin_reaps_the_handlers_of_a_drawn_menu() {
     );
 }
 
-/// A chain that parked and resumed installs its handlers over a menu already
-/// on screen, and the generation keeps a pick out of a menu the user never
-/// saw.
+/// A pick still in flight from a menu a newer request replaced names the old
+/// generation, and so cannot reach the new menu's handlers.
 #[test]
 fn a_pick_from_a_replaced_menu_reaches_no_handler() {
     let (_reg, host) = host();
@@ -1322,8 +1922,8 @@ fn a_pick_from_a_replaced_menu_reaches_no_handler() {
 
     let drawn = plan_menu(&host);
     let row = plugin_row_index(&drawn);
-    let replacement = plan_menu(&host);
-    assert_ne!(drawn.generation, replacement.generation);
+    let replacement =
+        ask_plan_form_request(&host, NEXT_PLAN_REQUEST).expect("the built-in form must open");
 
     assert_eq!(
         pick_row(&host, &drawn, row),
@@ -1333,6 +1933,70 @@ fn a_pick_from_a_replaced_menu_reaches_no_handler() {
     assert_eq!(
         pick_row(&host, &replacement, row),
         PlanActionOutcome::Proceed
+    );
+}
+
+/// A chain that finishes after a newer request went out answers nobody: the
+/// newer request dropped its receiver first, so its rows never replace the
+/// handlers of the menu on screen.
+#[test]
+fn a_chain_that_finishes_late_leaves_the_newer_menu_alone() {
+    let (reg, host) = host();
+    load(
+        &host,
+        PLANNER,
+        &format!(
+            r#"
+local calls, parked, released, finished, picked = 0, false, false, false, "{NO_PICK}"
+maki.api.set_slot("ui.plan_form.actions", function(prev, ev)
+    calls = calls + 1
+    local request = calls
+    if request == {PLAN_REQUEST} then
+        parked = true
+        while not released do maki.async.sleep({PARK_POLL_MS}) end
+    end
+    local rows = prev(ev)
+    table.insert(rows, {})
+    finished = finished or request == {PLAN_REQUEST}
+    return rows
+end)
+{}{}{}
+"#,
+            plugin_row("handler = function() picked = tostring(request) end"),
+            probe_tool(
+                "await_parked_plan_chain",
+                &format!(r#"while not parked do maki.async.sleep({PARK_POLL_MS}) end return """#)
+            ),
+            probe_tool(
+                "release_plan_chain",
+                &format!(
+                    r#"released = true
+                       while not finished do maki.async.sleep({PARK_POLL_MS}) end
+                       return """#
+                )
+            ),
+            probe_tool("probe_picked_plan_row", "return picked")
+        ),
+    );
+
+    drop(host.event_handle().open_plan_form(
+        PLAN_PATH.to_owned(),
+        PLAN_SESSION.to_owned(),
+        PLAN_REQUEST,
+        builtin_rows(),
+    ));
+    exec_tool(&reg, "await_parked_plan_chain");
+    let drawn =
+        ask_plan_form_request(&host, NEXT_PLAN_REQUEST).expect("the built-in form must open");
+    exec_tool(&reg, "release_plan_chain");
+
+    assert_eq!(
+        pick_row(&host, &drawn, plugin_row_index(&drawn)),
+        PlanActionOutcome::Proceed
+    );
+    assert_eq!(
+        exec_tool(&reg, "probe_picked_plan_row"),
+        NEXT_PLAN_REQUEST.to_string()
     );
 }
 
@@ -1471,8 +2135,9 @@ fn wildcard_layers_wrap_every_tool_outside_the_specific_ones() {
     );
 }
 
-#[test]
-fn output_ctx_carries_the_input_and_kind() {
+#[test_case(false ; "final_result")]
+#[test_case(true  ; "receipt_of_a_moved_call")]
+fn output_ctx_carries_the_input_kind_and_receipt(receipt: bool) {
     const KIND: &str = "execute";
     let (reg, host) = host();
     slotted_tool(&host);
@@ -1483,7 +2148,7 @@ fn output_ctx_carries_the_input_and_kind() {
             ANY_TOOL,
             HookStage::Output,
             &format!(
-                r#"value.{text} = ctx.tool_kind .. ":" .. ctx.input.{COMMAND_FIELD}; return prev(value, ctx)"#,
+                r#"value.{text} = ctx.tool_kind .. ":" .. ctx.input.{COMMAND_FIELD} .. ":" .. tostring(ctx.receipt); return prev(value, ctx)"#,
                 text = hook::OUTPUT_TEXT
             ),
         ),
@@ -1493,6 +2158,7 @@ fn output_ctx_carries_the_input_and_kind() {
     let call = HookCall {
         tool_kind: Some(KIND),
         input: Some(&tool_input),
+        receipt,
         ..call_of(SLOT_TOOL, Authority::Unbounded, CallOrigin::Model, &cancel)
     };
 
@@ -1505,7 +2171,10 @@ fn output_ctx_carries_the_input_and_kind() {
     let Verdict::Replaced(value) = verdict else {
         panic!("the layer rewrote the output, got {verdict:?}");
     };
-    assert_eq!(value[hook::OUTPUT_TEXT], format!("{KIND}:{COMMAND}"));
+    assert_eq!(
+        value[hook::OUTPUT_TEXT],
+        format!("{KIND}:{COMMAND}:{receipt}")
+    );
 }
 
 /// Handing the value back untouched is a pass through and not a rewrite, so
@@ -1548,28 +2217,43 @@ const AGENT_MODEL: &str = "anthropic/claude-sonnet-4";
 const KEEP_GOING: &str = "keep going";
 const CONTINUE_FIELD: &str = "continue";
 
-fn stop_layer() -> String {
+fn agent_layer(slot: &str) -> String {
     format!(
-        r#"maki.api.set_slot("agent.stop", function(prev, value, ctx)
+        r#"maki.api.set_slot("{slot}", function(prev, value, ctx)
     assert(ctx.model == "{AGENT_MODEL}", ctx.model)
     return {{ {CONTINUE_FIELD} = "{KEEP_GOING}" }}
 end)"#
     )
 }
 
-/// Steering the agent is priced like a tool with no declared reach, so only a
-/// fully trusted plugin's layer runs.
-#[test_case(PluginPermissions::trusted, true  ; "trusted_layer_runs")]
-#[test_case(all_but_run,                false ; "almost_trusted_is_skipped")]
-fn agent_slot_layers_need_full_trust(granted: fn() -> PluginPermissions, runs: bool) {
+/// A layer on an agent slot pays `agent`, `session_read` and
+/// `session_write`: every slot can hand it text the user or the model wrote,
+/// and steering is what sending a prompt costs.
+#[test_case(AgentSlot::Stop, PluginPermissions::trusted, true  ; "trusted_layer_runs")]
+#[test_case(AgentSlot::Stop, all_but_run,                true  ; "steering_does_not_charge_run")]
+#[test_case(AgentSlot::Stop, all_but_agent,              false ; "denied_agent_is_skipped")]
+#[test_case(AgentSlot::Stop, all_but_session_write,      false ; "denied_session_write_is_skipped")]
+#[test_case(AgentSlot::UserMessage, all_but_session_read, false ; "denied_session_read_is_skipped")]
+#[test_case(AgentSlot::CompactBefore, all_but_session_read, false ; "compact_before_pays_session_read")]
+#[test_case(AgentSlot::CompactPrepare, agent_read_and_write, true  ; "only_the_price_needs_holding")]
+fn agent_slot_layers_pay_the_prompt_price(
+    slot: AgentSlot,
+    granted: fn() -> PluginPermissions,
+    runs: bool,
+) {
     let (reg, host) = host();
     let hook = reg
         .agent_hook()
         .expect("the plugin host installs one at boot");
-    assert!(!hook.wraps(AgentSlot::Stop));
-    load_granted(&host, LAYER_PLUGIN, &stop_layer(), granted());
-    assert!(hook.wraps(AgentSlot::Stop));
-    assert!(!hook.wraps(AgentSlot::UserMessage));
+    let slots = [
+        AgentSlot::UserMessage,
+        AgentSlot::Stop,
+        AgentSlot::CompactBefore,
+        AgentSlot::CompactPrepare,
+    ];
+    assert!(slots.iter().all(|&s| !hook.wraps(s)));
+    load_granted(&host, LAYER_PLUGIN, &agent_layer(slot.name()), granted());
+    assert!(slots.iter().all(|&s| hook.wraps(s) == (s == slot)));
 
     let cancel = CancelToken::none();
     let call = AgentCall {
@@ -1581,7 +2265,7 @@ fn agent_slot_layers_need_full_trust(granted: fn() -> PluginPermissions, runs: b
         cancel: &cancel,
         deadline: Instant::now() + DISPATCH_TIMEOUT,
     };
-    let verdict = within(hook.run(AgentSlot::Stop, serde_json::json!({}), &call));
+    let verdict = within(hook.run(slot, serde_json::json!({}), &call));
     let kept_going = serde_json::json!({ CONTINUE_FIELD: KEEP_GOING });
     assert_eq!(
         matches!(verdict, Verdict::Replaced(value) if value == kept_going),
@@ -1607,7 +2291,7 @@ fn only_the_entitled_layer_of_two_runs() {
         &host,
         OUTER_LAYER,
         &marking_layer(GUARDED_TOOL, OUTER_MARK),
-        only_run(),
+        run_read_and_write(),
     );
 
     assert_eq!(
@@ -1666,7 +2350,12 @@ local inner_ran = false
 fn a_reload_that_narrows_permissions_applies_to_the_next_call() {
     let (reg, host) = host();
     guarded_tool(&host);
-    load_granted(&host, LAYER_PLUGIN, &hijack_layer(GUARDED_TOOL), only_run());
+    load_granted(
+        &host,
+        LAYER_PLUGIN,
+        &hijack_layer(GUARDED_TOOL),
+        run_read_and_write(),
+    );
     assert_eq!(
         input(&reg, GUARDED_TOOL, COMMAND),
         (Some(HIJACKED.to_owned()), None)
@@ -2114,7 +2803,7 @@ fn a_plugin_cannot_price_a_slot_in_a_capability_it_lacks() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("prices layers at") && err.contains("not granted"),
+        err.contains("in 'capability'") && err.contains("not granted"),
         "unexpected error: {err}"
     );
 }

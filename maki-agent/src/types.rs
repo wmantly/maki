@@ -1,21 +1,28 @@
 use std::any::Any;
 use std::fmt::Write;
-use std::path::Path;
+use std::ops::AddAssign;
+use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use flume::{Receiver, Sender};
+use futures::FutureExt;
 use maki_config::ToolKey;
 use maki_providers::{
-    AgentError, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason, TokenUsage,
-    add_cost,
+    AgentError, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason, TaskEnd,
+    TokenUsage, add_cost,
 };
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use strum::Display;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, watch};
+use tracing::warn;
 
+use crate::SessionControl;
 pub const NO_FILES_FOUND: &str = "No files found";
+const UNPRICED_UNDER_CAP: &str =
+    "maki has no price for this model, so --max-budget-usd does not count its turns";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepFileEntry {
@@ -33,6 +40,10 @@ pub struct GrepLine {
     pub line_nr: usize,
     pub text: String,
     pub is_match: bool,
+    /// `text` lost its end to the line limit and closes with a marker the
+    /// file does not have.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 impl GrepLine {
@@ -41,6 +52,7 @@ impl GrepLine {
             line_nr,
             text: text.into(),
             is_match: true,
+            cut: false,
         }
     }
 
@@ -49,6 +61,7 @@ impl GrepLine {
             line_nr,
             text: text.into(),
             is_match: false,
+            cut: false,
         }
     }
 }
@@ -151,6 +164,10 @@ pub struct TextOutput {
     /// [`ContentBlock::ToolResult`] for providers to expand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loaded_tools: Vec<String>,
+    /// Pixels the call returned beside its text, in the order `text` marks
+    /// them. Each rides to the model as a [`ContentBlock::Image`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageSource>,
 }
 
 impl From<String> for TextOutput {
@@ -160,6 +177,7 @@ impl From<String> for TextOutput {
             instructions: None,
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         }
     }
 }
@@ -184,6 +202,8 @@ impl<'de> Deserialize<'de> for TextOutput {
                 state: Option<serde_json::Value>,
                 #[serde(default)]
                 loaded_tools: Vec<String>,
+                #[serde(default)]
+                images: Vec<ImageSource>,
             },
         }
         match Raw::deserialize(deserializer)? {
@@ -193,11 +213,13 @@ impl<'de> Deserialize<'de> for TextOutput {
                 instructions,
                 state,
                 loaded_tools,
+                images,
             } => Ok(Self {
                 text,
                 instructions,
                 state,
                 loaded_tools,
+                images,
             }),
         }
     }
@@ -250,6 +272,10 @@ pub enum ToolOutput {
     },
 }
 
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// Saturating arithmetic so callers can't overflow with any combination of inputs.
 fn lines_remaining_after(total: usize, start_line: usize, shown: usize) -> usize {
     let end = start_line.saturating_add(shown).saturating_sub(1);
@@ -269,23 +295,21 @@ impl ToolOutput {
                 if *total_lines > shown {
                     Some(format!("{shown} of {total_lines} lines"))
                 } else {
-                    Some(format!("{shown} lines"))
+                    Some(counted(shown, "line", "lines"))
                 }
             }
-            Self::WriteCode { byte_count, .. } => Some(format!("{byte_count} bytes")),
+            Self::WriteCode { byte_count, .. } => Some(counted(*byte_count, "byte", "bytes")),
             Self::GrepResult { entries } => {
                 let matches: usize = entries.iter().map(|e| e.match_count()).sum();
-                let files = entries.len();
-                let f = if files == 1 { "file" } else { "files" };
-                Some(format!("{matches} matches in {files} {f}"))
+                Some(format!(
+                    "{} in {}",
+                    counted(matches, "match", "matches"),
+                    counted(entries.len(), "file", "files")
+                ))
             }
-            Self::ReadDir(t) => {
-                let n = t.text.lines().count();
-                Some(format!("{n} entries"))
-            }
+            Self::ReadDir(t) => Some(counted(t.text.lines().count(), "entry", "entries")),
             Self::Plain(text) | Self::Markdown(text) if !text.text.is_empty() => {
-                let n = text.text.lines().count();
-                Some(format!("{n} lines"))
+                Some(counted(text.text.lines().count(), "line", "lines"))
             }
             Self::Image { text, .. } => Some(
                 text.strip_prefix("[image: ")
@@ -317,6 +341,14 @@ impl ToolOutput {
     pub fn loaded_tools(&self) -> &[String] {
         match self {
             Self::Plain(t) | Self::Markdown(t) => &t.loaded_tools,
+            _ => &[],
+        }
+    }
+
+    pub fn images(&self) -> &[ImageSource] {
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => &t.images,
+            Self::Image { source, .. } => slice::from_ref(source),
             _ => &[],
         }
     }
@@ -374,6 +406,14 @@ impl ToolOutput {
                 Some(&mut t.text)
             }
             _ => None,
+        }
+    }
+
+    /// A hook that denies an output only ever saw its text, so the pixels
+    /// beside it go too.
+    pub fn drop_images(&mut self) {
+        if let Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) = self {
+            t.images.clear();
         }
     }
 
@@ -506,6 +546,10 @@ pub struct ToolDoneEvent {
     /// doom-loop refusal, a restored transcript) has none.
     #[serde(skip)]
     pub call: Option<Box<CallRecord>>,
+    /// The call moved to the background and `output` is its receipt. Travels
+    /// live only: a restored transcript shows the receipt text alone.
+    #[serde(skip)]
+    pub backgrounded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -518,17 +562,35 @@ pub struct CallRecord {
 const UNKNOWN_TOOL: &str = "unknown";
 
 impl ToolDoneEvent {
-    pub fn error(id: String, message: impl Into<String>) -> Self {
-        let message: String = message.into();
+    pub fn new(id: String, tool: Arc<str>, output: ToolOutput, is_error: bool) -> Self {
         Self {
             id,
-            tool: Arc::from(UNKNOWN_TOOL),
-            output: Arc::new(ToolOutput::Plain(message.into())),
-            is_error: true,
+            tool,
+            output: Arc::new(output),
+            is_error,
             annotation: None,
             written_path: None,
             call: None,
+            backgrounded: false,
         }
+    }
+
+    pub fn error(id: String, message: impl Into<String>) -> Self {
+        let message: String = message.into();
+        Self::new(
+            id,
+            Arc::from(UNKNOWN_TOOL),
+            ToolOutput::Plain(message.into()),
+            true,
+        )
+    }
+
+    /// How long the call ran before this result, a receipt's until the move.
+    /// Zero when dispatch did not time it.
+    pub fn ran_for(&self) -> Duration {
+        self.call
+            .as_ref()
+            .map_or(Duration::ZERO, |call| call.duration)
     }
 
     pub fn written_path(&self) -> Option<&str> {
@@ -539,28 +601,25 @@ impl ToolDoneEvent {
             .as_deref()
             .or_else(|| self.output.written_path())
     }
-
-    pub fn wrote_to(&self, plan_path: &Path) -> bool {
-        self.written_path()
-            .is_some_and(|wp| Path::new(wp) == plan_path)
-    }
 }
 
 pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
     let mut content = Vec::with_capacity(results.len());
     let mut images = Vec::new();
+    let mut receipts = Vec::new();
     for r in results {
+        if r.backgrounded {
+            receipts.push(r.id.clone());
+        }
         content.push(ContentBlock::ToolResult {
             tool_use_id: r.id,
             content: r.output.as_text(),
             is_error: r.is_error,
             loaded_tools: r.output.loaded_tools().to_vec(),
         });
-        if let ToolOutput::Image { source, .. } = r.output.as_ref() {
-            images.push(ContentBlock::Image {
-                source: source.clone(),
-            });
-        }
+        images.extend(r.output.images().iter().map(|source| ContentBlock::Image {
+            source: source.clone(),
+        }));
     }
     // Anthropic wants every tool_result before other content in the user
     // message, so images go after all results.
@@ -568,6 +627,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
     Message {
         role: Role::User,
         content,
+        receipts,
         ..Default::default()
     }
 }
@@ -581,12 +641,14 @@ pub enum DoneReason {
     EndTurn,
     MaxTokens,
     MaxTurns,
+    /// The session spent its `max_budget_usd`.
+    MaxBudget,
     Cancelled,
     /// A manual `/compact` ended the run, but no user turn ended with it, so
     /// a goal loop should not treat this as a turn boundary.
     Compact,
-    /// An `agent.user_message` layer dropped the message before the model saw
-    /// it.
+    /// Nothing new reached the model: an `agent.user_message` layer dropped
+    /// the message, or [`crate::Agent::resume`] found nothing to answer.
     Dropped,
 }
 
@@ -608,6 +670,11 @@ pub enum SteerKind {
     MessageDropped,
     /// `agent.stop` kept the run going after the model ended its turn.
     Continued,
+    /// `agent.compact.before` deferred an automatic compaction; the text is
+    /// the nudge that becomes the model's next message.
+    CompactDeferred,
+    /// The layer's post-compaction words from `agent.compact.before`.
+    CompactContinued,
 }
 
 /// Why a session ended, as `SessionEnd` handlers see it in `data.reason`.
@@ -627,10 +694,39 @@ pub enum SessionEndReason {
     /// `/reload` is rebuilding the plugin host. The session carries on in the
     /// next generation, so a handler cleaning up for good wants `Shutdown`.
     Reload,
-    /// An ACP client started or loaded a session over this one.
+    /// An ACP client loaded this session again while it was open, and the
+    /// reload took its place.
     Replaced,
     /// A headless run finished.
     Completed,
+}
+
+/// One spelling for the mark, whether the UI draws it on a row or
+/// `maki.agent.call_tool` hands it to a caller's `on_annotation`.
+pub const ALLOWED_BY: &str = "allowed by";
+
+/// Spelled the way `maki.task.list()` spells a task's status, so a part reads
+/// like any other task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartStatus {
+    Working,
+    Done,
+    Error,
+    Cancelled,
+}
+
+/// A piece of a call, like the `bash` child of a `batch`, that gets its own
+/// task under the call once the call moves. A subagent child already has a
+/// task of its own, so it is never a part.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolPart {
+    /// Stable across reports, or the part opens a new tab each time.
+    pub id: String,
+    pub name: String,
+    pub tool: Arc<str>,
+    pub status: PartStatus,
+    pub body: Option<Arc<SharedBuf>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -640,6 +736,10 @@ pub enum AgentEvent {
         text: String,
     },
     ThinkingDelta {
+        text: String,
+    },
+    /// A note the model wrote to the user between tool calls.
+    ProgressUpdate {
         text: String,
     },
     ToolPending {
@@ -654,6 +754,17 @@ pub enum AgentEvent {
         content: String,
     },
     ToolDone(Box<ToolDoneEvent>),
+    /// A running top-level call gained (`true`) or lost a background hook, so
+    /// a Ctrl+B press would move it now.
+    ToolMovable {
+        id: String,
+        movable: bool,
+    },
+    /// What a running top-level call is made of now, see [`ToolPart`].
+    ToolParts {
+        id: String,
+        parts: Vec<ToolPart>,
+    },
     TurnComplete(Box<TurnCompleteEvent>),
     ToolResultsSubmitted {
         message: Box<Message>,
@@ -681,12 +792,14 @@ pub enum AgentEvent {
         context_size: u32,
         context_window: u32,
     },
+    CompactionStarted,
     CompactionDone {
         context_size_before: u32,
         context_size_after: u32,
         context_window: u32,
         /// So a plugin can check the summary kept what matters.
         summary: String,
+        duration_ms: u64,
     },
     Retry {
         attempt: u32,
@@ -697,6 +810,10 @@ pub enum AgentEvent {
         message: String,
         /// The provider rejected the credentials, so a re-login is what fixes it.
         auth: bool,
+        /// What the run spent before it failed, the same bill a `Done` carries,
+        /// so a frontend settles either ending alike. Empty when no run started.
+        #[serde(flatten)]
+        totals: RunTotals,
     },
     PermissionRequest {
         id: String,
@@ -706,6 +823,14 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// A `permission.prompt` layer allowed a call that would have prompted.
+    /// The prompt is where the user learns what the agent is about to do, so
+    /// a frontend marks the row instead. `id` is the closest row the user can
+    /// see: for a call inside `code_execution` that is the script's row.
+    AllowedByPlugin {
+        id: String,
+        plugin: String,
+    },
     AuthRequired,
     Nudge,
     /// One line for the user about something the host did that the transcript
@@ -713,6 +838,20 @@ pub enum AgentEvent {
     /// prompt.
     Notice {
         text: String,
+    },
+    /// The transcript line of an observation the loop just accepted, such as
+    /// a background result. History keeps the observation, so a restore
+    /// shows the same line.
+    ObservationLine {
+        text: String,
+        /// What the line unfolds to, see `observation_detail`.
+        detail: Option<String>,
+        /// `detail` is markdown, see [`Message::markdown`].
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        markdown: bool,
+        /// Set when the line answers a background task, for its colored dot.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<TaskEnd>,
     },
     /// A plugin changed the run in a way the transcript alone would not show.
     /// `text` is the message as sent, the reason for a drop, or the message
@@ -754,10 +893,11 @@ pub enum AgentEvent {
 }
 
 impl AgentEvent {
-    pub fn error(error: &AgentError) -> Self {
+    pub fn error(error: &AgentError, totals: RunTotals) -> Self {
         Self::Error {
             message: error.user_message(),
             auth: error.is_auth_error(),
+            totals,
         }
     }
 }
@@ -765,25 +905,32 @@ impl AgentEvent {
 /// Wakes the UI loop so a change made on another thread is painted now, not on
 /// the loop's next timed poll. Wakes pile up into one until the loop looks, so
 /// a plugin writing in a tight loop costs one frame, not one per write.
-#[derive(Clone)]
-pub struct UiWaker(Sender<()>);
+#[derive(Clone, Default)]
+pub struct UiWaker(Arc<Notify>);
 
 impl UiWaker {
-    pub fn new() -> (Self, Receiver<()>) {
-        let (tx, rx) = flume::bounded(1);
-        (Self(tx), rx)
+    pub fn wake(&self) {
+        self.0.notify_one();
     }
 
-    pub fn wake(&self) {
-        let _ = self.0.try_send(());
+    /// Resolves once a wake came in that the loop has not taken yet.
+    pub async fn woken(&self) {
+        self.0.notified().await;
+    }
+
+    /// Takes a pending wake without waiting for one.
+    pub fn take_wake(&self) -> bool {
+        self.woken().now_or_never().is_some()
     }
 }
 
 /// Append-only buffer for streaming tool output to the UI. Writers append
-/// under a Mutex, readers get a cheap Arc clone via `read_if_dirty()`.
+/// to a watch channel, readers get a cheap Arc clone through a [`BufWatch`].
 pub struct SharedBuf {
-    committed: Mutex<Arc<Vec<SnapshotLine>>>,
-    dirty: AtomicBool,
+    committed: watch::Sender<BufferSnapshot>,
+    /// Never marks anything seen, so a watch cloned from it sees the buf's
+    /// content once a write happened, and nothing on an untouched buf.
+    unseen: watch::Receiver<BufferSnapshot>,
     /// Only a buffer shown in a plugin window gets one, since the UI reads
     /// those on a tick. A tool body is repainted by the agent events that
     /// carry it.
@@ -798,9 +945,10 @@ pub struct SharedBuf {
 
 impl SharedBuf {
     pub fn new() -> Self {
+        let (committed, unseen) = watch::channel(BufferSnapshot::default());
         Self {
-            committed: Mutex::new(Arc::new(Vec::new())),
-            dirty: AtomicBool::new(false),
+            committed,
+            unseen,
             waker: OnceLock::new(),
             on_change: Mutex::new(None),
             click: Mutex::new(None),
@@ -859,26 +1007,26 @@ impl SharedBuf {
     }
 
     pub fn append(&self, line: SnapshotLine) {
-        let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::make_mut(&mut guard).push(line);
-        drop(guard);
-        self.dirty.store(true, Ordering::Release);
+        self.committed
+            .send_modify(|snapshot| Arc::make_mut(&mut snapshot.lines).push(line));
         self.notify_change();
     }
 
     pub fn set_lines(&self, lines: Vec<SnapshotLine>) {
-        let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Arc::new(lines);
-        drop(guard);
-        self.dirty.store(true, Ordering::Release);
+        self.set_lines_with_head(lines, 0);
+    }
+
+    /// See [`BufferSnapshot::head`].
+    pub fn set_lines_with_head(&self, lines: Vec<SnapshotLine>, head: usize) {
+        self.committed.send_replace(BufferSnapshot {
+            lines: Arc::new(lines),
+            head,
+        });
         self.notify_change();
     }
 
     pub fn len(&self) -> usize {
-        self.committed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.committed.borrow().lines.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -886,25 +1034,38 @@ impl SharedBuf {
     }
 
     pub fn read(&self) -> Arc<Vec<SnapshotLine>> {
-        let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(&guard)
+        self.take().lines
     }
 
-    pub fn read_if_dirty(&self) -> Option<Arc<Vec<SnapshotLine>>> {
-        if !self.dirty.swap(false, Ordering::AcqRel) {
-            return None;
-        }
-        let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Some(Arc::clone(&guard))
-    }
-
-    /// A copy for a tool reply. Leaves the dirty flag alone: only the UI
-    /// clears it, and a reply can die on the way there (a cancelled run's
-    /// events are stale), which would strand the last repaint a tool made
-    /// on its way out. Re-reading the same lines once costs nothing.
     pub fn take(&self) -> BufferSnapshot {
-        let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        BufferSnapshot::from_arc(Arc::clone(&guard))
+        self.committed.borrow().clone()
+    }
+}
+
+/// One reader of a [`SharedBuf`]. A moved call streams into one buf that two
+/// places draw, the row it left and its task tab. So every reader keeps its
+/// own mark, and one reading never hides a change from the other.
+pub struct BufWatch {
+    buf: Arc<SharedBuf>,
+    rx: watch::Receiver<BufferSnapshot>,
+}
+
+impl BufWatch {
+    pub fn new(buf: Arc<SharedBuf>) -> Self {
+        let rx = buf.unseen.clone();
+        Self { buf, rx }
+    }
+
+    pub fn buf(&self) -> &Arc<SharedBuf> {
+        &self.buf
+    }
+
+    /// The buf's lines, if they changed since this watch last looked.
+    pub fn changed(&mut self) -> Option<BufferSnapshot> {
+        self.rx
+            .has_changed()
+            .unwrap_or(false)
+            .then(|| self.rx.borrow_and_update().clone())
     }
 }
 
@@ -926,14 +1087,28 @@ impl Serialize for SharedBuf {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct BufferSnapshot {
     pub lines: Arc<Vec<SnapshotLine>>,
+    /// How many leading lines say what the buffer is about, like the command
+    /// above a bash output. A tool row that moved to the background keeps
+    /// only these, because the rest now streams in the task's tab.
+    #[serde(skip)]
+    pub head: usize,
 }
 
 impl BufferSnapshot {
     pub fn from_arc(lines: Arc<Vec<SnapshotLine>>) -> Self {
-        Self { lines }
+        Self { lines, head: 0 }
+    }
+
+    /// The [`Self::head`] lines alone, or `None` when there are none.
+    pub fn head_only(&self) -> Option<Self> {
+        let head = self.head.min(self.lines.len());
+        (head > 0).then(|| Self {
+            lines: Arc::new(self.lines[..head].to_vec()),
+            head,
+        })
     }
 
     pub fn plain_text(text: String) -> Self {
@@ -1032,6 +1207,12 @@ pub struct TurnCompleteEvent {
     pub message: Message,
     pub usage: TokenUsage,
     pub model: String,
+    /// The provider slug that served the turn. `model` is a bare id with no
+    /// provider in it, so a provider reached only in earlier turns could not be
+    /// named without this. Additive (`Serialize`-only event); empty when a
+    /// fixture never set it.
+    #[serde(default)]
+    pub provider: Arc<str>,
     #[serde(skip)]
     pub cost: Option<f64>,
     /// What the same turn would have cost at the provider's published list
@@ -1052,7 +1233,7 @@ pub struct TurnCompleteEvent {
 }
 
 /// What one run spent, itself and everything it spawned.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct RunTotals {
     pub usage: TokenUsage,
     pub cost: Option<f64>,
@@ -1060,6 +1241,83 @@ pub struct RunTotals {
     /// alike so the total is never a partial sum of whichever turns happened
     /// to be subsidised.
     pub list_cost: Option<f64>,
+}
+
+impl RunTotals {
+    /// What `self` holds beyond `earlier`, a smaller total of the same spend.
+    /// Every paid round carries tokens, so when none moved nothing was spent,
+    /// whatever residue two float sums of the same rounds leave in the costs.
+    pub fn since(&self, earlier: &Self) -> Self {
+        let usage = TokenUsage {
+            input: self.usage.input.saturating_sub(earlier.usage.input),
+            output: self.usage.output.saturating_sub(earlier.usage.output),
+            cache_creation: self
+                .usage
+                .cache_creation
+                .saturating_sub(earlier.usage.cache_creation),
+            cache_read: self
+                .usage
+                .cache_read
+                .saturating_sub(earlier.usage.cache_read),
+            cost: None,
+        };
+        if usage == TokenUsage::default() {
+            return Self::default();
+        }
+        Self {
+            usage,
+            cost: cost_since(self.cost, earlier.cost),
+            list_cost: cost_since(self.list_cost, earlier.list_cost),
+        }
+    }
+}
+
+impl AddAssign for RunTotals {
+    fn add_assign(&mut self, rhs: Self) {
+        self.usage += rhs.usage;
+        add_cost(&mut self.cost, rhs.cost);
+        add_cost(&mut self.list_cost, rhs.list_cost);
+    }
+}
+
+fn cost_since(now: Option<f64>, earlier: Option<f64>) -> Option<f64> {
+    now.map(|now| now - earlier.unwrap_or_default())
+        .filter(|spent| *spent > 0.0)
+}
+
+/// The cost a frontend reports: runs that ended plus the one still streaming.
+/// Turns land their cost as they go, but once a run ends its ledger is the
+/// truth, since it also counts compaction and what work moved off an earlier
+/// turn spent since, which no turn reported.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CostTally {
+    settled: Option<f64>,
+    running: Option<f64>,
+}
+
+impl CostTally {
+    pub fn starting_at(cost: Option<f64>) -> Self {
+        Self {
+            settled: cost,
+            running: None,
+        }
+    }
+
+    pub fn turn(&mut self, cost: Option<f64>) {
+        add_cost(&mut self.running, cost);
+    }
+
+    /// The run ended: `ledger` is the cost its `Done` or `Error` carries.
+    pub fn settle(&mut self, ledger: Option<f64>) {
+        self.running = None;
+        add_cost(&mut self.settled, ledger);
+    }
+
+    pub fn total(&self) -> Option<f64> {
+        let mut total = self.settled;
+        add_cost(&mut total, self.running);
+        total
+    }
 }
 
 /// Spend accumulator for one run, chained to the run that spawned it.
@@ -1072,22 +1330,58 @@ pub struct RunTotals {
 pub struct RunLedger {
     totals: Mutex<RunTotals>,
     parent: Option<Arc<RunLedger>>,
+    /// The session's dollar cap. Only a root ledger has one: children pass
+    /// their spend up, so the root sees every run, subagent and compaction.
+    cap: Option<f64>,
+    warned_unpriced: AtomicBool,
 }
 
 impl RunLedger {
+    /// A root ledger that stops the session once `limit_usd` is spent.
+    pub fn capped(limit_usd: f64) -> Self {
+        Self {
+            cap: Some(limit_usd),
+            ..Self::default()
+        }
+    }
+
+    /// Whether this ledger or one above it has spent its cap. Spend is booked
+    /// after the fact, so the check sits before each request.
+    pub fn exhausted(&self) -> bool {
+        self.cap
+            .is_some_and(|cap| self.totals().cost.is_some_and(|spent| spent >= cap))
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.exhausted())
+    }
+
     pub fn child(parent: &Arc<Self>) -> Arc<Self> {
+        Self::carrying(parent, RunTotals::default())
+    }
+
+    /// A child that opens with `carried` on it: spend `parent` already holds,
+    /// which this one reports again but never passes up.
+    pub fn carrying(parent: &Arc<Self>, carried: RunTotals) -> Arc<Self> {
         Arc::new(Self {
-            totals: Mutex::default(),
+            totals: Mutex::new(carried),
             parent: Some(Arc::clone(parent)),
+            ..Self::default()
         })
     }
 
     pub fn add(&self, usage: TokenUsage, cost: Option<f64>, list_cost: Option<f64>) {
-        {
-            let mut totals = self.locked();
-            totals.usage += usage;
-            add_cost(&mut totals.cost, cost);
-            add_cost(&mut totals.list_cost, list_cost);
+        *self.locked() += RunTotals {
+            usage,
+            cost,
+            list_cost,
+        };
+        if self.first_unpriced_turn_under_cap(cost) {
+            warn!(
+                cap_usd = self.cap,
+                "unpriced turn, budget cap cannot count it"
+            );
+            eprintln!("warning: {UNPRICED_UNDER_CAP}");
         }
         if let Some(parent) = &self.parent {
             parent.add(usage, cost, list_cost);
@@ -1096,6 +1390,10 @@ impl RunLedger {
 
     pub fn totals(&self) -> RunTotals {
         *self.locked()
+    }
+
+    fn first_unpriced_turn_under_cap(&self, cost: Option<f64>) -> bool {
+        self.cap.is_some() && cost.is_none() && !self.warned_unpriced.swap(true, Ordering::Relaxed)
     }
 
     /// A poisoned lock only means another run panicked mid-update. The totals
@@ -1120,27 +1418,33 @@ pub struct SubagentInfo {
     #[serde(skip)]
     pub opts: Option<RequestOptions>,
     #[serde(skip)]
-    pub answer_tx: Option<flume::Sender<String>>,
-    /// Where a host queues messages for this subagent. Its loop drains the
-    /// queue between turns, so a message lands as a user interrupt.
+    pub answer_tx: Option<UnboundedSender<String>>,
+    /// How a host reaches this subagent: its inbox, status and stop. Every
+    /// subagent has one, so a chat without one has not heard from its
+    /// subagent yet.
     #[serde(skip)]
-    pub inbox: Option<Arc<crate::SubagentInbox>>,
+    pub control: Arc<SessionControl>,
+    /// The model's call this session runs under when that is not its own
+    /// `task` call, like the `batch` it is a child of. Once that call moves,
+    /// `/tasks` lists the session under it.
+    #[serde(skip)]
+    pub parent_call: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct EventSender {
-    tx: Sender<Envelope>,
+    tx: UnboundedSender<Envelope>,
     run_id: u64,
 }
 
 impl EventSender {
-    pub fn new(tx: Sender<Envelope>, run_id: u64) -> Self {
+    pub fn new(tx: UnboundedSender<Envelope>, run_id: u64) -> Self {
         Self { tx, run_id }
     }
 
     pub fn send(&self, event: impl Into<AgentEvent>) -> Result<(), AgentError> {
         self.tx
-            .try_send(Envelope {
+            .send(Envelope {
                 event: event.into(),
                 subagent: None,
                 run_id: self.run_id,
@@ -1149,11 +1453,11 @@ impl EventSender {
     }
 
     pub fn send_envelope(&self, envelope: Envelope) -> Result<(), AgentError> {
-        self.tx.try_send(envelope).map_err(|_| AgentError::Channel)
+        self.tx.send(envelope).map_err(|_| AgentError::Channel)
     }
 
     pub fn try_send(&self, event: impl Into<AgentEvent>) {
-        let _ = self.tx.try_send(Envelope {
+        let _ = self.tx.send(Envelope {
             event: event.into(),
             subagent: None,
             run_id: self.run_id,
@@ -1189,7 +1493,7 @@ pub struct Envelope {
 /// [`EventSender`] clones until the VM garbage-collects them, which never
 /// happens on an idle VM.
 pub fn event_stream() -> (EventStreamGuard, SessionEvents) {
-    let (tx, rx) = flume::unbounded();
+    let (tx, rx) = unbounded_channel();
     (EventStreamGuard { tx }, SessionEvents { rx, closed: false })
 }
 
@@ -1202,7 +1506,7 @@ pub fn event_stream() -> (EventStreamGuard, SessionEvents) {
 /// collector's schedule.
 #[derive(Debug)]
 pub struct EventStreamGuard {
-    tx: Sender<Envelope>,
+    tx: UnboundedSender<Envelope>,
 }
 
 impl EventStreamGuard {
@@ -1213,7 +1517,7 @@ impl EventStreamGuard {
 
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(Envelope {
+        let _ = self.tx.send(Envelope {
             event: AgentEvent::StreamClosed,
             subagent: None,
             run_id: 0,
@@ -1225,7 +1529,7 @@ impl Drop for EventStreamGuard {
 /// split the terminal item and one of them would wait forever.
 #[derive(Debug)]
 pub struct SessionEvents {
-    rx: Receiver<Envelope>,
+    rx: UnboundedReceiver<Envelope>,
     /// Kept instead of dropping `rx`, so a retained [`EventSender`] still
     /// reports success: the stream ends because the marker said so, never
     /// because a sender happened to notice a dead channel.
@@ -1238,14 +1542,14 @@ impl SessionEvents {
     /// delivered first and everything sent after it is lost. That is why a
     /// session drops its guard only once the run returned and history landed.
     ///
-    /// Cancel-safe: the only suspension point is flume's `recv_async`, which
+    /// Cancel-safe: the only suspension point is tokio's `recv`, which
     /// leaves a queued envelope in the queue when dropped.
     pub async fn next(&mut self) -> Option<Envelope> {
         if self.closed {
             return None;
         }
-        match self.rx.recv_async().await {
-            Ok(envelope) if !matches!(envelope.event, AgentEvent::StreamClosed) => Some(envelope),
+        match self.rx.recv().await {
+            Some(envelope) if !matches!(envelope.event, AgentEvent::StreamClosed) => Some(envelope),
             _ => {
                 self.closed = true;
                 None
@@ -1257,36 +1561,50 @@ impl SessionEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_lite::future::poll_once;
     use std::pin::pin;
+
+    use futures::FutureExt;
+    use maki_providers::ImageMediaType;
     use test_case::test_case;
 
-    #[test_case(ToolOutput::Plain("ok".into()),                      Some("1 lines")     ; "plain_short_annotates")]
+    #[test_case(ToolOutput::Plain("ok".into()),                      Some("1 line")      ; "plain_short_annotates")]
     #[test_case(ToolOutput::Plain((0..20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n").into()), Some("20 lines") ; "plain_long_annotates")]
     #[test_case(ToolOutput::Plain(String::new().into()),             None                ; "plain_empty_no_annotation")]
     #[test_case(ToolOutput::ReadCode { path: "a.rs".into(), start_line: 1, lines: vec!["x".into(); 5], total_lines: 5, instructions: None }, Some("5 lines") ; "read_code_full_file")]
     #[test_case(ToolOutput::ReadCode { path: "a.rs".into(), start_line: 10, lines: vec!["x".into(); 5], total_lines: 100, instructions: None }, Some("5 of 100 lines") ; "read_code_partial")]
     #[test_case(ToolOutput::WriteCode { path: "a.rs".into(), byte_count: 99, lines: vec![] }, Some("99 bytes") ; "write_code_bytes")]
-    #[test_case(ToolOutput::GrepResult { entries: vec![GrepFileEntry { path: "a.rs".into(), groups: vec![GrepMatchGroup::single(1, "hit")] }] }, Some("1 matches in 1 file") ; "grep_file_count")]
+    #[test_case(ToolOutput::GrepResult { entries: vec![GrepFileEntry { path: "a.rs".into(), groups: vec![GrepMatchGroup::single(1, "hit")] }] }, Some("1 match in 1 file") ; "grep_file_count")]
     #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: String::new(), after: String::new(), summary: "ok".into() }, None ; "diff_no_annotation")]
     fn annotation_cases(output: ToolOutput, expected: Option<&str>) {
         assert_eq!(output.annotation().as_deref(), expected);
     }
 
     const FILTERABLE_TEXT: &str = "body";
+    const PIXELS: &str = "aGVsbG8=";
+
+    fn text_with_images(images: &[&str]) -> TextOutput {
+        TextOutput {
+            images: images
+                .iter()
+                .map(|data| ImageSource::new(ImageMediaType::Jpeg, Arc::from(*data)))
+                .collect(),
+            ..FILTERABLE_TEXT.into()
+        }
+    }
 
     fn text_with_state() -> TextOutput {
         TextOutput {
             text: FILTERABLE_TEXT.into(),
             instructions: None,
             state: Some(serde_json::json!({ "text": FILTERABLE_TEXT })),
-            loaded_tools: Vec::new(),
+            ..FILTERABLE_TEXT.into()
         }
     }
 
     #[test_case(ToolOutput::Plain(FILTERABLE_TEXT.into()),   Some(FILTERABLE_TEXT) ; "plain_without_state_lends_text")]
     #[test_case(ToolOutput::Plain(text_with_state()),        None                  ; "plain_with_state_withholds_text")]
     #[test_case(ToolOutput::Markdown(text_with_state()),     None                  ; "markdown_with_state_withholds_text")]
+    #[test_case(ToolOutput::Plain(text_with_images(&[PIXELS])), Some(FILTERABLE_TEXT) ; "plain_with_images_lends_text")]
     #[test_case(ToolOutput::ReadDir(FILTERABLE_TEXT.into()), Some(FILTERABLE_TEXT) ; "read_dir_without_state_lends_text")]
     #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: String::new(), after: String::new(), summary: FILTERABLE_TEXT.into() }, None ; "diff_withholds_text")]
     fn filterable_text_needs_text_to_be_the_sole_representation(
@@ -1426,7 +1744,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_results_builds_message_with_tool_result_blocks() {
+    fn tool_results_builds_message_with_tool_result_blocks_and_receipts() {
         let msg = tool_results(vec![
             ToolDoneEvent {
                 call: None,
@@ -1436,6 +1754,7 @@ mod tests {
                 is_error: false,
                 annotation: None,
                 written_path: None,
+                backgrounded: true,
             },
             ToolDoneEvent {
                 call: None,
@@ -1445,10 +1764,12 @@ mod tests {
                 is_error: true,
                 annotation: None,
                 written_path: None,
+                backgrounded: false,
             },
         ]);
         assert!(matches!(msg.role, Role::User));
         assert_eq!(msg.content.len(), 2);
+        assert_eq!(msg.receipts, ["t1"]);
         assert!(
             matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, is_error, .. } if tool_use_id == "t1" && !is_error)
         );
@@ -1474,14 +1795,26 @@ mod tests {
             is_error: false,
             annotation: None,
             written_path: None,
+            backgrounded: false,
         };
+
+        let mcp_images = ToolOutput::Plain(text_with_images(&["b25l", "dHdv"]));
 
         let msg = tool_results(vec![
             done("t1", image("aGVsbG8=")),
-            done("t2", ToolOutput::Plain("ok".into())),
+            done("t2", mcp_images),
             done("t3", image("aW1n")),
         ]);
-        assert_eq!(msg.content.len(), 5);
+        let pixels: Vec<&str> = msg
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Image { source } => Some(&*source.data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pixels, ["aGVsbG8=", "b25l", "dHdv", "aW1n"]);
+        assert_eq!(msg.content.len(), 7);
         assert!(
             matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t1" && content == "[image: pic.png 1KB]")
         );
@@ -1491,12 +1824,15 @@ mod tests {
         assert!(
             matches!(&msg.content[2], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "t3")
         );
-        assert!(
-            matches!(&msg.content[3], ContentBlock::Image { source } if &*source.data == "aGVsbG8=")
-        );
-        assert!(
-            matches!(&msg.content[4], ContentBlock::Image { source } if &*source.data == "aW1n")
-        );
+    }
+
+    #[test]
+    fn text_output_images_survive_a_session_save() {
+        let output = ToolOutput::Plain(text_with_images(&[PIXELS]));
+        let saved = serde_json::to_string(&output).unwrap();
+        let loaded: ToolOutput = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.as_text(), FILTERABLE_TEXT);
+        assert_eq!(&*loaded.images()[0].data, PIXELS);
     }
 
     #[test_case(
@@ -1548,27 +1884,6 @@ mod tests {
     }
 
     #[test]
-    fn wrote_to_checks_path_and_error_flag() {
-        let ok_event = ToolDoneEvent {
-            call: None,
-            id: "id".into(),
-            tool: Arc::from("write"),
-            output: Arc::new(ToolOutput::Plain("wrote 10 bytes".into())),
-            is_error: false,
-            annotation: None,
-            written_path: Some("/plans/slug.md".into()),
-        };
-        assert!(!ok_event.wrote_to(Path::new("/plans/other.md")));
-
-        let err_event = ToolDoneEvent {
-            call: None,
-            is_error: true,
-            ..ok_event
-        };
-        assert!(!err_event.wrote_to(Path::new("/plans/slug.md")));
-    }
-
-    #[test]
     fn read_code_backward_compat_deserialization() {
         let json = r#"{"ReadCode":{"path":"a.rs","start_line":1,"lines":["x"]}}"#;
         let output: ToolOutput = serde_json::from_str(json).unwrap();
@@ -1607,28 +1922,19 @@ mod tests {
     }
 
     #[test]
-    fn shared_buf_lifecycle() {
-        let buf = SharedBuf::new();
+    fn every_watch_sees_each_change_once() {
+        let buf = Arc::new(SharedBuf::new());
+        let mut row = BufWatch::new(Arc::clone(&buf));
+        let mut tab = BufWatch::new(Arc::clone(&buf));
+        assert!(row.changed().is_none(), "an untouched buf has nothing new");
 
-        assert!(buf.is_empty());
-        assert!(buf.read_if_dirty().is_none());
+        buf.append(line("a"));
+        buf.append(line("b"));
 
-        for i in 0..3 {
-            buf.append(line(&format!("l{i}")));
+        for watch in [&mut row, &mut tab] {
+            assert_eq!(watch.changed().unwrap().text(), "a\nb");
+            assert!(watch.changed().is_none());
         }
-        assert_eq!(buf.len(), 3);
-
-        let snap = buf.read_if_dirty().expect("dirty after appends");
-        assert_eq!(snap.len(), 3);
-        assert_eq!(snap[0].spans[0].text, "l0");
-        assert!(buf.read_if_dirty().is_none(), "clean after read");
-
-        buf.append(line("l3"));
-        let _ = buf.take();
-        assert!(
-            buf.read_if_dirty().is_some(),
-            "take must leave the flag for the UI"
-        );
     }
 
     #[test]
@@ -1636,46 +1942,38 @@ mod tests {
         let buf = SharedBuf::new();
         buf.append(line("a"));
         buf.append(line("b"));
-        let snap = buf.read_if_dirty().unwrap();
+        let snap = buf.read();
         buf.append(line("c"));
         assert_eq!(snap.len(), 2, "held Arc must not see new appends");
-        let snap2 = buf.read_if_dirty().unwrap();
-        assert_eq!(snap2.len(), 3);
+        assert_eq!(buf.read().len(), 3);
     }
 
-    #[test]
-    fn shared_buf_poisoned_mutex_recovery() {
+    #[test_case(&[],         ""     ; "emptied_buf_reports_the_write")]
+    #[test_case(&["a", "b"], "a\nb" ; "written_buf_shows_its_content")]
+    fn fresh_watch_sees_what_was_written(written: &[&str], expected: &str) {
         let buf = Arc::new(SharedBuf::new());
-        let buf2 = Arc::clone(&buf);
-        let h = std::thread::spawn(move || {
-            let _guard = buf2.committed.lock().unwrap();
-            panic!("intentional poison");
-        });
-        let _ = h.join();
-        buf.append(SnapshotLine { spans: vec![] });
+        buf.set_lines(written.iter().copied().map(line).collect());
+        let mut watch = BufWatch::new(buf);
+        assert_eq!(watch.changed().unwrap().text(), expected);
+        assert!(watch.changed().is_none());
     }
 
     #[test]
     fn buffer_snapshot_first_line_text() {
-        let empty = BufferSnapshot {
-            lines: Arc::new(vec![]),
-        };
-        assert_eq!(empty.first_line_text(), "");
+        assert_eq!(BufferSnapshot::default().first_line_text(), "");
 
-        let multi = BufferSnapshot {
-            lines: Arc::new(vec![SnapshotLine {
-                spans: vec![
-                    SnapshotSpan {
-                        text: "hello ".into(),
-                        style: SpanStyle::Default,
-                    },
-                    SnapshotSpan {
-                        text: "world".into(),
-                        style: SpanStyle::Named("bold".into()),
-                    },
-                ],
-            }]),
-        };
+        let multi = BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine {
+            spans: vec![
+                SnapshotSpan {
+                    text: "hello ".into(),
+                    style: SpanStyle::Default,
+                },
+                SnapshotSpan {
+                    text: "world".into(),
+                    style: SpanStyle::Named("bold".into()),
+                },
+            ],
+        }]));
         assert_eq!(multi.first_line_text(), "hello world");
     }
 
@@ -1723,33 +2021,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_event_tool_snapshot_theme_gen_backwards_compat() {
-        const OMIT_MSG: &str = "theme_gen: None must not appear in serialized JSON";
-        const COMPAT_MSG: &str = "missing theme_gen must deserialize as None (backwards compat)";
-
-        let event = AgentEvent::ToolSnapshot {
-            id: "t1".into(),
-            snapshot: BufferSnapshot {
-                lines: Arc::new(vec![]),
-            },
-            theme_gen: None,
-        };
-        let json = serde_json::to_string(&event).unwrap();
-        assert!(!json.contains("theme_gen"), "{OMIT_MSG}");
-
-        #[derive(Deserialize)]
-        struct ToolSnapshotFields {
-            #[allow(dead_code)]
-            id: String,
-            #[serde(default)]
-            theme_gen: Option<u64>,
-        }
-        let json_without = r#"{"id":"t1"}"#;
-        let parsed: ToolSnapshotFields = serde_json::from_str(json_without).unwrap();
-        assert_eq!(parsed.theme_gen, None, "{COMPAT_MSG}");
-    }
-
-    #[test]
     fn text_output_serde_legacy_bare_string() {
         const MSG: &str = "old sessions store Plain as a bare string";
         let json = r#"{"Plain":"hello world"}"#;
@@ -1775,6 +2046,7 @@ mod tests {
             instructions: Some(blocks),
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         });
         let json = serde_json::to_string(&output).unwrap();
         let parsed: ToolOutput = serde_json::from_str(&json).unwrap();
@@ -1818,6 +2090,7 @@ mod tests {
             is_error,
             annotation: None,
             written_path,
+            backgrounded: false,
         };
         assert_eq!(event.written_path(), expected);
     }
@@ -1834,6 +2107,7 @@ mod tests {
             }]),
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         });
         let text = output.as_text();
         assert!(text.contains("fn main()"), "{INCLUDES_MSG}");
@@ -1850,12 +2124,15 @@ mod tests {
 
     const FIRST_COST: f64 = 0.5;
     const SECOND_COST: f64 = 0.25;
-    const FIRST_INPUT: u32 = 10;
-    const SECOND_INPUT: u32 = 5;
+    const FIRST_INPUT: u64 = 10;
+    const SECOND_INPUT: u64 = 5;
     const OWN_SUBTREE_MSG: &str = "a child ledger reports only what it spent itself";
     const ROLLUP_MSG: &str = "a child's spend has to land in the parent's totals";
+    const CARRIED_ONCE_MSG: &str =
+        "a carried balance shows on the child and stays counted once on the parent";
+    const FLOAT_RESIDUE: f64 = 1e-12;
 
-    fn usage(input: u32) -> TokenUsage {
+    fn usage(input: u64) -> TokenUsage {
         TokenUsage {
             input,
             ..Default::default()
@@ -1877,6 +2154,18 @@ mod tests {
         assert_eq!(totals.usage.input, FIRST_INPUT + SECOND_INPUT);
         assert_eq!(totals.cost, expected);
         assert_eq!(totals.list_cost, expected);
+    }
+
+    #[test_case(Some(SECOND_COST), FIRST_COST + SECOND_COST ; "a_priced_ledger_replaces_its_turns")]
+    #[test_case(None, FIRST_COST ; "an_unpriced_ledger_adds_nothing")]
+    fn cost_tally_settles_a_run(ledger: Option<f64>, expected: f64) {
+        let mut tally = CostTally::starting_at(Some(FIRST_COST));
+        tally.turn(Some(FIRST_COST));
+        assert_eq!(tally.total(), Some(FIRST_COST * 2.0));
+
+        tally.settle(ledger);
+        tally.settle(None);
+        assert_eq!(tally.total(), Some(expected));
     }
 
     #[test]
@@ -1903,59 +2192,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn carried_spend_is_reported_by_the_child_but_not_passed_up() {
+        let parent = Arc::new(RunLedger::default());
+        parent.add(usage(FIRST_INPUT), Some(FIRST_COST), None);
+        let child = RunLedger::carrying(&parent, parent.totals());
+        child.add(usage(SECOND_INPUT), Some(SECOND_COST), None);
+
+        for totals in [child.totals(), parent.totals()] {
+            assert_eq!(
+                totals.usage.input,
+                FIRST_INPUT + SECOND_INPUT,
+                "{CARRIED_ONCE_MSG}"
+            );
+            assert_eq!(
+                totals.cost,
+                Some(FIRST_COST + SECOND_COST),
+                "{CARRIED_ONCE_MSG}"
+            );
+        }
+    }
+
+    #[test_case(SECOND_INPUT, Some(SECOND_COST) ; "spent_rounds_are_the_difference")]
+    #[test_case(0, None ; "no_tokens_means_no_spend_despite_cost_residue")]
+    fn totals_since_an_earlier_reading(input: u64, expected_cost: Option<f64>) {
+        let earlier = RunTotals {
+            usage: usage(FIRST_INPUT),
+            cost: Some(FIRST_COST),
+            list_cost: None,
+        };
+        let now = RunTotals {
+            usage: usage(FIRST_INPUT + input),
+            cost: Some(FIRST_COST + expected_cost.unwrap_or(FLOAT_RESIDUE)),
+            list_cost: None,
+        };
+
+        let spent = now.since(&earlier);
+        assert_eq!(spent.usage.input, input);
+        assert_eq!(spent.cost, expected_cost);
+    }
+
     const STREAM_RUN_IDS: [u64; 3] = [1, 2, 3];
     const STILL_PENDING: &str = "an empty stream must not resolve `next()`";
     const NO_LATE_EVENTS: &str = "events queued after the marker must stay invisible";
 
-    fn drain(events: &mut SessionEvents) -> Vec<u64> {
-        smol::block_on(async {
-            let mut seen = Vec::new();
-            while let Some(envelope) = events.next().await {
-                seen.push(envelope.run_id);
-            }
-            seen
-        })
+    async fn drain(events: &mut SessionEvents) -> Vec<u64> {
+        let mut seen = Vec::new();
+        while let Some(envelope) = events.next().await {
+            seen.push(envelope.run_id);
+        }
+        seen
     }
 
     /// The ordering the whole design rests on: the marker rides the same FIFO
     /// as the events, so nothing queued before it is lost. The first `next()`
     /// is polled on an empty queue and then dropped, the way a `select!` arm
     /// in the SDK pump does, and it must not swallow what lands afterwards.
-    #[test]
-    fn queued_events_arrive_in_order_before_the_close() {
+    #[tokio::test]
+    async fn queued_events_arrive_in_order_before_the_close() {
         let (guard, mut events) = event_stream();
-        smol::block_on(async {
+        {
             let mut pending = pin!(events.next());
-            assert!(
-                poll_once(pending.as_mut()).await.is_none(),
-                "{STILL_PENDING}"
-            );
+            assert!(pending.as_mut().now_or_never().is_none(), "{STILL_PENDING}");
             for run_id in STREAM_RUN_IDS {
                 guard.sender(run_id).send(AgentEvent::Nudge).unwrap();
             }
-        });
+        }
         drop(guard);
-        assert_eq!(drain(&mut events), STREAM_RUN_IDS);
+        assert_eq!(drain(&mut events).await, STREAM_RUN_IDS);
     }
 
     /// The marker is a point of no return, even for a reader that has not
     /// polled yet. A Lua tool context parks a sender on an idle VM forever, so
     /// its late send has to look fine to it and stay invisible to the reader.
-    #[test]
-    fn events_sent_after_the_close_are_never_observed() {
+    #[tokio::test]
+    async fn events_sent_after_the_close_are_never_observed() {
         let (guard, mut events) = event_stream();
         let retained = guard.sender(STREAM_RUN_IDS[0]);
         retained.send(AgentEvent::Nudge).unwrap();
         drop(guard);
         retained.send(AgentEvent::Nudge).unwrap();
-        assert_eq!(drain(&mut events), [STREAM_RUN_IDS[0]], "{NO_LATE_EVENTS}");
-        assert!(smol::block_on(events.next()).is_none(), "{NO_LATE_EVENTS}");
+        assert_eq!(
+            drain(&mut events).await,
+            [STREAM_RUN_IDS[0]],
+            "{NO_LATE_EVENTS}"
+        );
+        assert!(events.next().await.is_none(), "{NO_LATE_EVENTS}");
     }
 
     /// A derived sender is just another clone: it stamps its own run id on the
     /// same FIFO, and dropping it neither ends nor extends the stream.
-    #[test]
-    fn with_run_id_restamps_without_forking_the_stream() {
+    #[tokio::test]
+    async fn with_run_id_restamps_without_forking_the_stream() {
         let (guard, mut events) = event_stream();
         let original = guard.sender(STREAM_RUN_IDS[0]);
         let derived = original.with_run_id(STREAM_RUN_IDS[1]);
@@ -1964,7 +2292,7 @@ mod tests {
         original.send(AgentEvent::Nudge).unwrap();
         drop(guard);
         assert_eq!(
-            drain(&mut events),
+            drain(&mut events).await,
             [STREAM_RUN_IDS[1], STREAM_RUN_IDS[0]],
             "{NO_LATE_EVENTS}"
         );
@@ -1982,5 +2310,36 @@ mod tests {
             retained.send(AgentEvent::Nudge),
             Err(AgentError::Channel)
         ));
+    }
+
+    #[test]
+    fn capped_ledger_sees_spend_from_every_child() {
+        let root = Arc::new(RunLedger::capped(0.01));
+        let run = RunLedger::child(&root);
+        let subagent = RunLedger::child(&run);
+
+        subagent.add(TokenUsage::default(), Some(0.004), None);
+        assert!(!run.exhausted());
+        subagent.add(TokenUsage::default(), Some(0.007), None);
+        assert!(run.exhausted() && subagent.exhausted() && root.exhausted());
+        assert!(!RunLedger::child(&Arc::default()).exhausted());
+    }
+
+    #[test]
+    fn unpriced_turns_never_exhaust_the_cap_and_warn_once() {
+        let root = Arc::new(RunLedger::capped(0.01));
+        let subagent = RunLedger::child(&root);
+        subagent.add(usage(FIRST_INPUT), None, None);
+
+        assert!(!root.exhausted());
+        assert!(root.warned_unpriced.load(Ordering::Relaxed));
+        assert!(!root.first_unpriced_turn_under_cap(None));
+    }
+
+    #[test_case(None, None ; "uncapped")]
+    #[test_case(Some(0.01), Some(FIRST_COST) ; "priced")]
+    fn only_an_unpriced_turn_under_a_cap_warns(cap: Option<f64>, cost: Option<f64>) {
+        let ledger = cap.map_or_else(RunLedger::default, RunLedger::capped);
+        assert!(!ledger.first_unpriced_turn_under_cap(cost));
     }
 }

@@ -6,7 +6,7 @@ local output_limits = require("maki.output_limits")
 local NO_FILES_FOUND = "No files found"
 
 local opts = maki.api.register_options(output_limits.extend({
-  search_result_limit = { default = 100, min = 10, desc = "Max files returned per search." },
+  search_result_limit = { default = 100, min = 10, desc = "Max files the model sees per search." },
 }))
 
 local function glob_view_opts(ctx)
@@ -16,10 +16,11 @@ end
 
 maki.api.register_tool({
   name = "glob",
+  permission = "fs_read",
   kind = "search",
   description = [[Find files by glob pattern.
 
-- Respects .gitignore.
+- Respects .gitignore. Matches dotfiles.
 - Returns absolute paths sorted by modification time (newest first).
 - Prefer speculative parallel searches over sequential rounds of glob+grep.]],
 
@@ -52,14 +53,13 @@ maki.api.register_tool({
       return { llm_output = "error: pattern is required", is_error = true }
     end
 
-    local limit = opts.search_result_limit
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 
     local files, err = maki.fs.glob(pattern, {
       path = input.path,
       gitignore = true,
       sort = "mtime",
-      limit = limit,
+      limit = ctx:output_mode() == "compact" and opts.search_result_limit or nil,
     })
 
     if not files then

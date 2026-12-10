@@ -1,16 +1,20 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
-use crate::components::modal::Modal;
+use crate::components::modal::{BORDER, Modal, inset};
 use crate::components::scrollbar::render_vertical_scrollbar;
 use crate::components::streaming_content::StreamingContent;
-use crate::components::tool_display::{assistant_style, thinking_indicator, thinking_style};
+use crate::components::thinking;
+use crate::components::tool_display::{assistant_style, thinking_style};
 use crate::theme;
+
+use maki_config::ThinkingLines;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+use tokio::sync::mpsc::Receiver;
 
 use crate::repaint::{Cadence, Dirty};
 
@@ -18,7 +22,12 @@ const TITLE: &str = " /btw ";
 const H_PAD: u16 = 2;
 const WIDTH_PERCENT: u16 = 65;
 const MAX_HEIGHT_PERCENT: u16 = 80;
+/// Clicks never reach the modal, so its thinking stays the way the config
+/// draws it and never promises to open.
+const CLICK_EXPANDED: bool = false;
+const CLICKABLE: bool = false;
 
+#[derive(Debug, PartialEq)]
 pub enum BtwEvent {
     TextDelta(String),
     ThinkingDelta(String),
@@ -31,37 +40,37 @@ pub struct BtwModal {
     question: String,
     answer: StreamingContent,
     thinking: StreamingContent,
-    /// A copy of the transcript's setting, so both hide thinking the same way.
-    show_thinking: bool,
+    /// Same setting as the transcript, so thinking looks the same in both.
+    thinking_lines: ThinkingLines,
     /// `StreamingContent` keeps its styles by value and the modal outlives any
     /// number of theme switches, so this is what tells us to hand it new ones.
     theme_generation: u64,
     scroll: ModalScroll,
-    rx: Option<flume::Receiver<BtwEvent>>,
+    rx: Option<Receiver<BtwEvent>>,
 }
 
 impl BtwModal {
-    pub fn new(ms_per_char: u64, show_thinking: bool) -> Self {
+    pub fn new(ms_per_char: u64, thinking_lines: ThinkingLines) -> Self {
         let thinking = thinking_style();
         let answer = assistant_style();
         Self {
             open: false,
             question: String::new(),
-            answer: StreamingContent::new("", answer.text_style, answer.prefix_style, ms_per_char),
+            answer: StreamingContent::new("", answer.text_style, answer.label_style(), ms_per_char),
             thinking: StreamingContent::new(
-                thinking.prefix,
+                thinking.label,
                 thinking.text_style,
-                thinking.prefix_style,
+                thinking.label_style(),
                 ms_per_char,
             ),
-            show_thinking,
+            thinking_lines,
             theme_generation: theme::generation(),
             scroll: ModalScroll::new(),
             rx: None,
         }
     }
 
-    pub fn open(&mut self, question: &str, rx: flume::Receiver<BtwEvent>) {
+    pub fn open(&mut self, question: &str, rx: Receiver<BtwEvent>) {
         self.close();
         self.open = true;
         self.question = question.to_string();
@@ -86,11 +95,9 @@ impl BtwModal {
     /// A pending stream is drained by [`Self::poll`], which reports its own
     /// [`Dirty`].
     pub fn cadence(&self) -> Cadence {
-        // Hidden thinking draws a line count, so its typewriter reveals
-        // nothing; believing it would pin the loop at full frame rate for the
-        // whole reasoning phase (same guard as the transcript's cadence).
-        let smooth =
-            self.answer.is_animating() || (self.show_thinking && self.thinking.is_animating());
+        let smooth = self.answer.is_animating()
+            || (thinking::reveals_text(self.thinking_lines, CLICK_EXPANDED)
+                && self.thinking.is_animating());
         Cadence::when(self.open && smooth, Cadence::SMOOTH)
     }
 
@@ -99,7 +106,7 @@ impl BtwModal {
     }
 
     pub fn poll(&mut self) -> Dirty {
-        let Some(ref rx) = self.rx else {
+        let Some(ref mut rx) = self.rx else {
             return Dirty::NO;
         };
         let mut dirty = Dirty::NO;
@@ -143,25 +150,20 @@ impl BtwModal {
             return Rect::default();
         }
 
-        let border_chrome: u16 = 2;
-        let padded_width = (area.width as u32 * WIDTH_PERCENT as u32 / 100)
-            .saturating_sub((border_chrome + H_PAD * 2) as u32) as u16;
+        let modal = Modal {
+            title: TITLE,
+            width_percent: WIDTH_PERCENT,
+            min_width: 0,
+            max_height_percent: MAX_HEIGHT_PERCENT,
+        };
+        let padded_width = modal.width(area.width).saturating_sub(BORDER + H_PAD * 2);
 
         let lines = self.body_lines(padded_width);
         let total = Paragraph::new(lines.clone())
             .wrap(Wrap { trim: false })
             .line_count(padded_width) as u16;
-        let modal = Modal {
-            title: TITLE,
-            width_percent: WIDTH_PERCENT,
-            max_height_percent: MAX_HEIGHT_PERCENT,
-        };
         let (popup, inner) = modal.render(frame, area, total);
-        let padded = Rect {
-            x: inner.x + H_PAD,
-            width: inner.width.saturating_sub(H_PAD * 2),
-            ..inner
-        };
+        let padded = inset(inner, H_PAD);
         let viewport_h = padded.height;
         self.scroll.update_dimensions(total, viewport_h);
         let scroll = self.scroll.offset();
@@ -191,10 +193,15 @@ impl BtwModal {
             Line::default(),
         ];
         if !self.thinking.is_empty() {
-            if self.show_thinking {
-                lines.extend_from_slice(self.thinking.render_lines(width));
-            } else {
-                lines.extend(thinking_indicator(self.thinking.line_count(), false));
+            let collapsed = thinking::collapsed_view(
+                thinking::tail_rows(self.thinking_lines, CLICK_EXPANDED),
+                self.thinking.line_count(),
+                CLICKABLE,
+                |rows| self.thinking.render_tail(rows, width).map(<[_]>::to_vec),
+            );
+            match collapsed {
+                Some(collapsed) => lines.extend(collapsed),
+                None => lines.extend_from_slice(self.thinking.render_lines(width)),
             }
             lines.push(Line::default());
         }
@@ -211,9 +218,9 @@ impl BtwModal {
         let thinking = thinking_style();
         let answer = assistant_style();
         self.thinking
-            .set_style(thinking.prefix, thinking.text_style, thinking.prefix_style);
+            .set_style(thinking.label, thinking.text_style, thinking.label_style());
         self.answer
-            .set_style("", answer.text_style, answer.prefix_style);
+            .set_style("", answer.text_style, answer.label_style());
     }
 
     #[cfg(test)]
@@ -228,6 +235,10 @@ impl BtwModal {
 }
 
 impl Overlay for BtwModal {
+    fn is_prompting(&self) -> bool {
+        self.is_open()
+    }
+
     fn is_open(&self) -> bool {
         self.is_open()
     }
@@ -245,13 +256,18 @@ impl Overlay for BtwModal {
 mod tests {
     use super::*;
     use crate::components::key as key_ev;
+    use crate::markdown::EXPAND_HINT;
     use crossterm::event::KeyCode;
     use ratatui::style::Style;
     use test_case::test_case;
+    use tokio::sync::mpsc::{Sender, channel};
+
+    const EVENT_CAPACITY: usize = 64;
 
     const INSTANT: u64 = 0;
-    const SHOW_THINKING: bool = true;
     const WIDTH: u16 = 80;
+    const TAIL_ROWS: usize = 2;
+    const IDEA_COUNT: usize = 6;
     const THEME_A: &str = "dracula";
     const THEME_B: &str = "tokyonight";
     const REASONING: &str = "hmm, sqlite";
@@ -259,19 +275,31 @@ mod tests {
     const HIDDEN_COUNT: &str = "(1 lines)";
 
     fn modal() -> BtwModal {
-        BtwModal::new(INSTANT, SHOW_THINKING)
+        BtwModal::new(INSTANT, ThinkingLines::Never)
     }
 
-    fn open_modal(m: &mut BtwModal, question: &str) -> flume::Sender<BtwEvent> {
-        let (tx, rx) = flume::bounded(64);
+    fn idea(n: usize) -> String {
+        format!("idea {n:02}")
+    }
+
+    fn ideas() -> String {
+        (1..=IDEA_COUNT)
+            .map(|n| format!("- {}", idea(n)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn open_modal(m: &mut BtwModal, question: &str) -> Sender<BtwEvent> {
+        let (tx, rx) = channel(EVENT_CAPACITY);
         m.open(question, rx);
         tx
     }
 
     fn answer_a_question(m: &mut BtwModal) {
         let tx = open_modal(m, "q");
-        tx.send(BtwEvent::ThinkingDelta(REASONING.into())).unwrap();
-        tx.send(BtwEvent::TextDelta(ANSWER.into())).unwrap();
+        tx.try_send(BtwEvent::ThinkingDelta(REASONING.into()))
+            .unwrap();
+        tx.try_send(BtwEvent::TextDelta(ANSWER.into())).unwrap();
         let _ = m.poll();
     }
 
@@ -323,8 +351,8 @@ mod tests {
     fn poll_accumulates_text() {
         let mut m = modal();
         let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::TextDelta("hello ".into())).unwrap();
-        tx.send(BtwEvent::TextDelta("world".into())).unwrap();
+        tx.try_send(BtwEvent::TextDelta("hello ".into())).unwrap();
+        tx.try_send(BtwEvent::TextDelta("world".into())).unwrap();
         let _ = m.poll();
         assert!(m.answer_eq("hello world"));
     }
@@ -333,7 +361,7 @@ mod tests {
     fn poll_done_sets_done_and_drops_rx() {
         let mut m = modal();
         let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::Done).unwrap();
+        tx.try_send(BtwEvent::Done).unwrap();
         let _ = m.poll();
         assert!(!m.is_streaming());
     }
@@ -342,8 +370,8 @@ mod tests {
     fn poll_error_replaces_answer_and_marks_done() {
         let mut m = modal();
         let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::TextDelta("partial".into())).unwrap();
-        tx.send(BtwEvent::Error("oops".into())).unwrap();
+        tx.try_send(BtwEvent::TextDelta("partial".into())).unwrap();
+        tx.try_send(BtwEvent::Error("oops".into())).unwrap();
         let _ = m.poll();
         assert!(m.answer_eq("oops"));
         assert!(!m.is_streaming());
@@ -387,7 +415,8 @@ mod tests {
     fn double_open_resets_first() {
         let mut m = modal();
         let tx1 = open_modal(&mut m, "first");
-        tx1.send(BtwEvent::TextDelta("leftover".into())).unwrap();
+        tx1.try_send(BtwEvent::TextDelta("leftover".into()))
+            .unwrap();
         let _ = m.poll();
         m.scroll.update_dimensions(100, 10);
         m.scroll.scroll(-10);
@@ -403,7 +432,7 @@ mod tests {
         let mut m = modal();
         let tx = open_modal(&mut m, "q");
         m.close();
-        assert!(tx.send(BtwEvent::TextDelta("x".into())).is_err());
+        assert!(tx.try_send(BtwEvent::TextDelta("x".into())).is_err());
     }
 
     #[test]
@@ -428,12 +457,28 @@ mod tests {
     /// which never advances here because nothing draws it.
     #[test]
     fn hidden_thinking_is_summarised_not_printed() {
-        let mut m = BtwModal::new(INSTANT, false);
+        let mut m = BtwModal::new(INSTANT, ThinkingLines::Tail(0));
         answer_a_question(&mut m);
         let body = body_text(&mut m);
         assert!(!body.contains(REASONING), "reasoning leaked: {body}");
         assert!(body.contains(HIDDEN_COUNT), "no line count: {body}");
+        assert!(!body.contains(EXPAND_HINT), "nothing to click: {body}");
         assert!(body.contains(ANSWER), "answer missing: {body}");
+    }
+
+    /// Nothing in the modal can be clicked open, so it must never offer to.
+    #[test_case(ThinkingLines::Never, 1 ; "never_shows_it_all")]
+    #[test_case(ThinkingLines::Tail(TAIL_ROWS), IDEA_COUNT - TAIL_ROWS + 1 ; "tail_shows_the_last_rows")]
+    fn thinking_is_shown_from(thinking_lines: ThinkingLines, first_shown: usize) {
+        let mut m = BtwModal::new(INSTANT, thinking_lines);
+        let tx = open_modal(&mut m, "q");
+        tx.try_send(BtwEvent::ThinkingDelta(ideas())).unwrap();
+        let _ = m.poll();
+        let body = body_text(&mut m);
+        assert!(!body.contains(EXPAND_HINT), "nothing to click: {body}");
+        for n in 1..=IDEA_COUNT {
+            assert_eq!(body.contains(&idea(n)), n >= first_shown, "{n}: {body}");
+        }
     }
 
     /// The modal is built once at startup and lives through every theme switch,

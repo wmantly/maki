@@ -7,7 +7,9 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 21 built-in tools in this reference (20 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 23 built-in tools in this reference (22 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+
+**Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
 ## File Operations
 
@@ -16,17 +18,21 @@ Maki ships with 21 built-in tools in this reference (20 on by default, 1 opt-in 
 Execute a bash command.
 Commands run in the session's working directory (see Environment) by default.
 
+**Permission:** `run`
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
+| `background` | boolean | no |  | Run in the background. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need. |
 | `command` | string | yes |  | The bash command to execute |
-| `description` | string | no |  | Short description (3-5 words) of what the command does |
-| `tail` | integer | no |  | Return only the last N lines |
+| `description` | string | no |  | What the command does in 3-5 words, not the command itself |
 | `timeout` | integer | no | 120 | Timeout in seconds |
 | `workdir` | string | no | cwd | Working directory |
 
 ### `list` {#list}
 
 List directory contents. Returns entry names sorted alphabetically, directories first with a trailing /.
+
+**Permission:** `fs_read`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -36,15 +42,19 @@ List directory contents. Returns entry names sorted alphabetically, directories 
 
 Read a file. Returns contents with line numbers (1-indexed).
 
+**Permission:** `fs_read`
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
-| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the first line. |
+| `offset` | integer | no | Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end. |
 | `path` | string | yes | Absolute path to the file |
 
 ### `write` {#write}
 
 Write content to a file, replacing existing content.
+
+**Permission:** `fs_write`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -55,6 +65,8 @@ Write content to a file, replacing existing content.
 ### `edit` {#edit}
 
 Replace an exact string match in a file.
+
+**Permission:** `fs_write`
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -68,6 +80,8 @@ Replace an exact string match in a file.
 Make multiple find-and-replace edits to a single file atomically.
 Prefer this over edit when making multiple changes to the same file.
 
+**Permission:** `fs_write`
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `edits` | array | yes | Array of edit operations to apply sequentially |
@@ -75,11 +89,14 @@ Prefer this over edit when making multiple changes to the same file.
 
 ### `edit_lines` {#edit_lines}
 
-Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. Do not use with the batch tool.
+Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. `expect` is the current text of line `start`: line numbers from before your last edit of the file are stale, and a mismatch refuses the edit. Do not use with the batch tool.
+
+**Permission:** `fs_write`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `end` | integer | yes | Last line, inclusive |
+| `expect` | string | yes | Current text of line `start`, indentation optional |
 | `new_string` | string | yes | Replacement text |
 | `path` | string | yes | Absolute path to the file |
 | `start` | integer | yes | First line (1-indexed) |
@@ -87,6 +104,8 @@ Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new
 ### `insert_lines` <span class="badge badge-optin">opt-in</span> {#insert_lines}
 
 Insert `new_string` after line `line`, or at the top with 0. Only include new lines, never lines already in the file. Do not use with the batch tool.
+
+**Permission:** `fs_write`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -98,6 +117,8 @@ Insert `new_string` after line `line`, or at the top with 0. Only include new li
 
 Find files by glob pattern.
 
+**Permission:** `fs_read`
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `path` | string | no | cwd | Directory to search in |
@@ -107,11 +128,15 @@ Find files by glob pattern.
 
 Search file contents using regex.
 
+**Permission:** `fs_read`
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `context_after` | integer | no |  | Context lines after match |
 | `context_before` | integer | no |  | Context lines before match |
-| `include` | string | no |  | File glob filter (e.g. *.c) |
+| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
+| `exclude` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
+| `include` | string | no |  | File glob filter (e.g. *.c, or !**/tests/** to leave files out) |
 | `limit` | integer | no |  | Max match groups to return |
 | `path` | string | no | cwd | Directory to search in |
 | `pattern` | string | yes |  | Regex pattern |
@@ -120,6 +145,8 @@ Search file contents using regex.
 
 Return a compact overview of a source file: imports, type definitions, function signatures, and structure with their line numbers surrounded by []. ~70-90% more efficient than reading the full file.
 
+**Permission:** `fs_read`
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `path` | string | yes | Absolute path to the file |
@@ -127,6 +154,8 @@ Return a compact overview of a source file: imports, type definitions, function 
 ### `view_image` {#view_image}
 
 View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
+
+**Permission:** `fs_read`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -138,6 +167,8 @@ View an image file (png, jpeg, gif, webp) so you can actually see it; it is retu
 
 Executes multiple independent tool calls concurrently to reduce round-trips.
 
+**Permission:** undeclared
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `tool_calls` | array | yes | Array of tool calls to execute in parallel |
@@ -145,6 +176,8 @@ Executes multiple independent tool calls concurrently to reduce round-trips.
 ### `code_execution` {#code_execution}
 
 Execute Python in a sandbox where every tool is an async function.
+
+**Permission:** undeclared
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -159,6 +192,8 @@ Use this tool when you need to ask the user questions during execution. This all
 - Get decisions on implementation choices as you work
 - Offer choices to the user about what direction to take
 
+**Permission:** none
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `questions` | array | yes | List of questions to ask the user |
@@ -169,18 +204,46 @@ Use this tool when you need to ask the user questions during execution. This all
 
 Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
+**Permission:** undeclared
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
+| `background` | boolean | no | Run in the background. The result arrives as a message. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle. |
 | `description` | string | yes | Short (3-5 words) description of the task |
 | `model_tier` | string | no | Model tier (optional, omit to use current model, capped at current tier):<br>- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.<br>- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.<br>- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits. |
-| `output_schema` | string | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
+| `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
-| `thinking` | string | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
+| `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
+
+### `task_stop` {#task_stop}
+
+Stop a background task by id.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Task id from its receipt |
+
+### `task_message` {#task_message}
+
+Message a running background subagent by id, e.g. a new fact, a changed scope or "wrap up now". It reads it after its current step.
+Set interrupt only when it must act now: it cuts the current step, running tools included.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Task id from its receipt. A batch's id reaches every subagent in it |
+| `interrupt` | boolean | no | Cut the current step short |
+| `message` | string | yes | What the subagent should know or do |
 
 ### `todo_write` {#todo_write}
 
 Create or update a structured todo list to track tasks.
+
+**Permission:** none
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -190,16 +253,20 @@ Create or update a structured todo list to track tasks.
 
 Persistent, project-scoped scratchpad for learnings, patterns, decisions, and gotchas across sessions.
 
+**Permission:** undeclared
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `command` | string | yes | - `list [tags]`: tag-grouped index, no bodies.<br>- `read path\|tags`: one body (path) or collated bodies (tags).<br>- `write path tags content`: create or overwrite a note.<br>- `delete path` |
-| `content` | string | no | Body for write (frontmatter added automatically). |
+| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create/overwrite `path` with `content`; optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.<br>- `delete`: `path`. |
+| `content` | string | no | Body for write or append. Tags go in `tags`. Never include frontmatter. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
-| `tags` | array | no | snake_case tags. Filter for list/read; assigned on write (defaults to filename stem). |
+| `tags` | array | no | snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem). |
 
 ### `skill` {#skill}
 
 Load a skill that provides instructions and workflows for specific tasks.
+
+**Permission:** `fs_read`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -211,6 +278,8 @@ Load a skill that provides instructions and workflows for specific tasks.
 
 Fetch a URL and return its contents.
 
+**Permission:** `net`
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `format` | string | no |  | Output format: markdown (default), text, or html |
@@ -220,6 +289,8 @@ Fetch a URL and return its contents.
 ### `websearch` {#websearch}
 
 Search the web for real-time information using Exa AI.
+
+**Permission:** `net`
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|

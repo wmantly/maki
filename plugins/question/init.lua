@@ -23,8 +23,8 @@ local function normalize(questions)
   return questions
 end
 
--- The form leaves a hole for every skipped question, and a sparse array
--- round-trips through JSON as an object, which restore cannot index.
+-- The form leaves a hole for every skipped question. A very sparse array
+-- round-trips through JSON as an object, and restore cannot index that.
 local function dense(questions, answers)
   local out = {}
   for i = 1, #questions do
@@ -43,6 +43,7 @@ maki.api.register_tool({
       questions = {
         type = "array",
         description = "List of questions to ask the user",
+        accept_single = true,
         items = {
           type = "object",
           required = { "question" },
@@ -72,6 +73,7 @@ maki.api.register_tool({
     },
   },
   audiences = { "main" },
+  permission = {},
   timeout = false,
   header = function(input)
     local n = #input.questions

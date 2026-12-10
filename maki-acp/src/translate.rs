@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::{
@@ -6,10 +5,11 @@ use agent_client_protocol_schema::v1::{
     TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
-use maki_agent::DoneReason;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
+use maki_agent::{DisplayItem, DoneReason, display_order};
 use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
+use tokio::fs;
 
 const MIN_FENCE_LEN: usize = 3;
 const WRITE_TOOL: &str = "write";
@@ -18,6 +18,7 @@ const WRITE_TOOL: &str = "write";
 const MAX_DIFF_OLD_TEXT_BYTES: u64 = 256 * 1024;
 /// Model pricing is quoted in US dollars, so that is the reported currency.
 const CURRENCY: &str = "USD";
+const NOTICE_ID_PREFIX: &str = "notice-";
 
 /// File-level tools report a location so the client can follow along. Directory
 /// scoped tools (glob, grep, list) and commands (bash) target no single file.
@@ -78,6 +79,20 @@ pub fn text_delta(text: &str) -> SessionUpdate {
     ))))
 }
 
+/// An accepted observation's line, such as a background result, as a
+/// finished card, so it stands apart from the reply. The card has no
+/// content: the body the model read is never shown.
+pub fn notice(id: &str, line: &str) -> SessionUpdate {
+    SessionUpdate::ToolCall(
+        ToolCall::new(
+            ToolCallId::from(format!("{NOTICE_ID_PREFIX}{id}")),
+            line.to_owned(),
+        )
+        .kind(ToolKind::Other)
+        .status(ToolCallStatus::Completed),
+    )
+}
+
 pub fn thinking_delta(text: &str) -> SessionUpdate {
     SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
         text.to_string(),
@@ -118,7 +133,7 @@ pub fn tool_start(event: &ToolStartEvent, cwd: &Path, home: Option<&Path>) -> Se
 /// on its own, which is why we repeat the context here. Without a raw input
 /// (nothing was cached for this call) the dialog stays what it always was: a
 /// title built from the permission scopes.
-pub fn permission_update(
+pub async fn permission_update(
     id: String,
     title: String,
     tool: &str,
@@ -136,7 +151,7 @@ pub fn permission_update(
             fields = fields.locations(locations);
         }
 
-        if let Some(diff) = write_diff(tool, raw_input, cwd, home) {
+        if let Some(diff) = write_diff(tool, raw_input, cwd, home).await {
             fields = fields.content(vec![ToolCallContent::Diff(diff)]);
         }
     }
@@ -150,7 +165,7 @@ pub fn permission_update(
 /// or the user would approve what looks like wiping the file.
 /// `edit` gets no diff on purpose, applying its old_string/new_string here
 /// would be a second copy of the plugin's logic, free to drift.
-fn write_diff(
+async fn write_diff(
     tool: &str,
     raw_input: &serde_json::Value,
     cwd: &Path,
@@ -163,12 +178,12 @@ fn write_diff(
     let append = raw_input.get("append").and_then(serde_json::Value::as_bool) == Some(true);
     let path = resolve_path(input_path(raw_input)?, cwd, home)?;
 
-    let old_text = match fs::metadata(&path) {
+    let old_text = match fs::metadata(&path).await {
         // The model picks this path, and a FIFO reports a length of zero, walks
         // past the cap and then blocks the read until someone writes to it,
         // which would freeze every update this session still has to send.
         Ok(meta) if meta.len() > MAX_DIFF_OLD_TEXT_BYTES || !meta.is_file() => return None,
-        Ok(_) => fs::read_to_string(&path).ok(),
+        Ok(_) => fs::read_to_string(&path).await.ok(),
         Err(_) => None,
     };
     let new_text = match (&old_text, append) {
@@ -348,6 +363,8 @@ pub fn map_done_reason(reason: DoneReason) -> StopReason {
         DoneReason::EndTurn => StopReason::EndTurn,
         DoneReason::MaxTokens => StopReason::MaxTokens,
         DoneReason::MaxTurns => StopReason::MaxTurnRequests,
+        // ACP has no budget stop; like a turn cap, a limit the caller set ran out.
+        DoneReason::MaxBudget => StopReason::MaxTurnRequests,
         DoneReason::Cancelled => StopReason::Cancelled,
         // Manual `/compact` isn't a turn boundary; ACP has no dedicated
         // stop reason for housekeeping, so surface it as EndTurn.
@@ -364,7 +381,7 @@ pub fn map_done_reason(reason: DoneReason) -> StopReason {
 pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> SessionUpdate {
     let used = event
         .context_size
-        .unwrap_or_else(|| event.usage.context_tokens()) as u64;
+        .map_or_else(|| event.usage.context_tokens(), u64::from);
     let mut update = UsageUpdate::new(used, u64::from(event.context_window));
     if let Some(cost) = cost_total {
         update = update.cost(Cost::new(cost, CURRENCY));
@@ -372,12 +389,19 @@ pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> Sessi
     SessionUpdate::UsageUpdate(update)
 }
 
+/// A replayed card is named by its observation's place in history, which
+/// a live card's random id can never take.
 pub fn replay_history(messages: &[Message], cwd: &Path, home: Option<&Path>) -> Vec<SessionUpdate> {
     let mut updates = Vec::new();
-    for msg in messages {
-        match msg.role {
-            MsgRole::User => replay_user(msg, &mut updates),
-            MsgRole::Assistant => replay_assistant(msg, &mut updates, cwd, home),
+    for item in display_order(messages) {
+        match item {
+            DisplayItem::ObservationLine { index, text } => {
+                updates.push(notice(&index.to_string(), text));
+            }
+            DisplayItem::Message(msg) => match msg.role {
+                MsgRole::User => replay_user(msg, &mut updates),
+                MsgRole::Assistant => replay_assistant(msg, &mut updates, cwd, home),
+            },
         }
     }
     updates
@@ -422,6 +446,11 @@ fn replay_assistant(
     for block in &msg.content {
         match block {
             MsgBlock::Text { text } => updates.push(text_delta(text)),
+            MsgBlock::Thinking {
+                thinking,
+                progress_update: true,
+                ..
+            } => updates.push(text_delta(thinking)),
             MsgBlock::Thinking { thinking, .. } => updates.push(thinking_delta(thinking)),
             MsgBlock::ToolUse {
                 id, name, input, ..
@@ -477,6 +506,7 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
 
     use maki_providers::ImageSource;
@@ -496,8 +526,10 @@ mod tests {
     const OLD_TEXT: &str = "fn main() {}\n";
     const NEW_TEXT: &str = "fn main() { run() }\n";
     const MONITOR_NOTE: &str = "[monitor] build failed";
+    const NOTICE_LINE: &str = "Background agent finished: find auth";
+    const PROMPT: &str = "what changed";
+    const REPLY: &str = "the build is green";
     const CONTEXT_UPDATE_TEXT: &str = "<context-update>date: tomorrow</context-update>";
-    const CONTEXT_UPDATE_SUMMARY: &str = "Date changed";
 
     #[test_case("1: mod render\n2: mod segment", "```\n1: mod render\n2: mod segment\n```" ; "plain_text_gets_default_fence")]
     #[test_case("has ```rust\ncode\n``` inside", "````\nhas ```rust\ncode\n``` inside\n````" ; "fence_longer_than_inner_backticks")]
@@ -509,6 +541,7 @@ mod tests {
     /// model stopped" from "the agent ran out of turns" or "the prompt never
     /// ran".
     #[test_case(DoneReason::MaxTurns, StopReason::MaxTurnRequests ; "max_turns_maps_to_max_turn_requests")]
+    #[test_case(DoneReason::MaxBudget, StopReason::MaxTurnRequests ; "max_budget_maps_to_max_turn_requests")]
     #[test_case(DoneReason::Dropped, StopReason::Refusal ; "dropped_maps_to_refusal")]
     fn map_done_reason_renames(reason: DoneReason, expected: StopReason) {
         assert_eq!(map_done_reason(reason), expected);
@@ -530,6 +563,21 @@ mod tests {
             .collect()
     }
 
+    #[test_case(false, "agent_thought_chunk" ; "reasoning")]
+    #[test_case(true, "agent_message_chunk" ; "progress_update")]
+    fn replay_thinking_by_kind(progress_update: bool, expected: &str) {
+        let messages = vec![assistant(vec![MsgBlock::Thinking {
+            thinking: "hmm".into(),
+            signature: None,
+            reasoning_id: None,
+            progress_update,
+        }])];
+        let json = updates_json(&messages);
+        assert_eq!(json.len(), 1);
+        assert_eq!(json[0]["sessionUpdate"], expected);
+        assert_eq!(json[0]["content"]["text"], "hmm");
+    }
+
     #[test]
     fn replay_full_conversation_in_order() {
         let messages = vec![
@@ -538,6 +586,8 @@ mod tests {
                 MsgBlock::Thinking {
                     thinking: "hmm".into(),
                     signature: None,
+                    reasoning_id: None,
+                    progress_update: false,
                 },
                 MsgBlock::Text {
                     text: "let me check".into(),
@@ -555,27 +605,9 @@ mod tests {
             }]),
         ];
 
-        let json = updates_json(&messages);
-        assert_eq!(json.len(), 6);
-        assert_eq!(json[0]["sessionUpdate"], "user_message_chunk");
-        assert_eq!(json[0]["content"]["text"], "hello");
-        assert_eq!(json[1]["sessionUpdate"], "agent_thought_chunk");
-        assert_eq!(json[1]["content"]["text"], "hmm");
-        assert_eq!(json[2]["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(json[2]["content"]["text"], "let me check");
-        assert_eq!(json[3]["sessionUpdate"], "tool_call");
-        assert_eq!(json[3]["toolCallId"], "tu-1");
-        assert!(json[3]["kind"].is_null());
-        assert_eq!(json[3]["rawInput"]["command"], "ls");
-        assert_eq!(json[4]["sessionUpdate"], "tool_call_update");
-        assert_eq!(json[4]["toolCallId"], "tu-1");
-        assert_eq!(json[4]["status"], "completed");
-        assert_eq!(
-            json[4]["content"][0]["content"]["text"],
-            "```\nfile.rs\n```"
-        );
-        assert_eq!(json[5]["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(json[5]["content"]["text"], "done");
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(updates_json(&messages));
+        });
     }
 
     #[test]
@@ -586,19 +618,49 @@ mod tests {
         assert_eq!(json[0]["content"]["text"], "what user typed");
     }
 
+    fn observation_with(line: Option<&str>) -> Message {
+        let mut observation = Message::observation(MONITOR_NOTE.into());
+        observation.display_text = line.map(str::to_owned);
+        observation
+    }
+
+    /// A restored result line replays as the same finished card the client
+    /// saw live, named by its observation's place in history, and the body
+    /// the model read never reaches the client. Where it goes is
+    /// `display_order`'s call.
+    #[test]
+    fn replay_shows_an_observation_line_as_a_finished_card() {
+        let messages = [
+            observation_with(Some(NOTICE_LINE)),
+            Message::user(PROMPT.into()),
+            assistant(vec![MsgBlock::Text { text: REPLY.into() }]),
+        ];
+
+        let json = updates_json(&messages);
+
+        assert_eq!(json.len(), 3);
+        assert_eq!(json[0]["sessionUpdate"], "user_message_chunk");
+        assert_eq!(json[1]["sessionUpdate"], "tool_call");
+        assert_eq!(json[1]["toolCallId"], format!("{NOTICE_ID_PREFIX}0"));
+        assert_eq!(json[1]["title"], NOTICE_LINE);
+        assert_eq!(json[1]["status"], "completed");
+        assert_eq!(json[2], serde_json::to_value(text_delta(REPLY)).unwrap());
+        assert!(!serde_json::to_string(&json).unwrap().contains(MONITOR_NOTE));
+    }
+
+    #[test_case(None ; "absent")]
+    #[test_case(Some("") ; "blank")]
+    fn replay_hides_an_observation_without_a_line(line: Option<&str>) {
+        assert!(updates_json(&[observation_with(line)]).is_empty());
+    }
+
     #[test]
     fn replay_hides_synthetic_messages() {
         assert!(updates_json(&[Message::synthetic("injected".into())]).is_empty());
     }
 
     #[test_case(Message::observation(MONITOR_NOTE.into()) ; "observation")]
-    #[test_case(
-        Message::context_update(
-            CONTEXT_UPDATE_TEXT.into(),
-            CONTEXT_UPDATE_SUMMARY.into(),
-            Default::default(),
-        ) ; "context_update"
-    )]
+    #[test_case(Message::context_update(CONTEXT_UPDATE_TEXT.into(), Default::default()) ; "context_update")]
     fn replay_never_speaks_host_text_as_the_user(msg: Message) {
         assert!(updates_json(&[msg]).is_empty());
     }
@@ -739,6 +801,7 @@ mod tests {
             is_error,
             annotation: None,
             written_path: written.map(str::to_owned),
+            backgrounded: false,
         }
     }
 
@@ -839,6 +902,7 @@ mod tests {
                 ..Default::default()
             },
             model: "test-model".into(),
+            provider: Default::default(),
             cost,
             subsidised_list_cost: None,
             context_size,
@@ -873,7 +937,7 @@ mod tests {
         assert_eq!(json["used"], 51_200);
     }
 
-    fn permission_json(
+    async fn permission_json(
         tool: &str,
         raw_input: Option<&serde_json::Value>,
         cwd: &Path,
@@ -885,26 +949,29 @@ mod tests {
             raw_input,
             cwd,
             Some(Path::new(HOME)),
-        );
+        )
+        .await;
         serde_json::to_value(update).unwrap()
     }
 
-    fn write_permission_json(dir: &Path) -> serde_json::Value {
+    async fn write_permission_json(dir: &Path) -> serde_json::Value {
         permission_json(
             WRITE_TOOL,
             Some(&json!({"path": REL_PATH, "content": NEW_TEXT})),
             dir,
         )
+        .await
     }
 
     #[test_case(WRITE_TOOL, json!({"path": REL_PATH, "content": NEW_TEXT}), true ; "write_input_gets_a_diff")]
     #[test_case(EDIT_TOOL, json!({"path": REL_PATH, "old_string": "a", "new_string": "b"}), false ; "edit_input_has_no_diff")]
-    fn permission_update_carries_file_context(
+    #[tokio::test]
+    async fn permission_update_carries_file_context(
         tool: &str,
         raw_input: serde_json::Value,
         has_diff: bool,
     ) {
-        let json = permission_json(tool, Some(&raw_input), Path::new(CWD));
+        let json = permission_json(tool, Some(&raw_input), Path::new(CWD)).await;
         assert_eq!(json["toolCallId"], PERMISSION_ID);
         assert_eq!(json["title"], PERMISSION_TITLE);
         assert_eq!(json["rawInput"], raw_input);
@@ -919,7 +986,8 @@ mod tests {
     /// version, because the write lock is taken after the permission gate.
     #[test_case(None, None ; "a_new_file_has_no_old_text")]
     #[test_case(Some(OLD_TEXT.to_string()), Some(OLD_TEXT) ; "an_existing_file_diffs_against_disk")]
-    fn write_permission_diffs_against_the_file_on_disk(
+    #[tokio::test]
+    async fn write_permission_diffs_against_the_file_on_disk(
         on_disk: Option<String>,
         expected_old: Option<&str>,
     ) {
@@ -930,22 +998,22 @@ mod tests {
             fs::write(&path, contents).unwrap();
         }
 
-        let json = write_permission_json(dir.path());
+        let json = write_permission_json(dir.path()).await;
         assert_eq!(json["content"][0]["type"], "diff");
         assert_eq!(json["content"][0]["path"], path.to_str().unwrap());
         assert_eq!(json["content"][0]["newText"], NEW_TEXT);
         assert_eq!(json["content"][0]["oldText"], json!(expected_old));
     }
 
-    #[test]
-    fn append_permission_diffs_old_text_plus_the_tail() {
+    #[tokio::test]
+    async fn append_permission_diffs_old_text_plus_the_tail() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(REL_PATH);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, OLD_TEXT).unwrap();
 
         let input = json!({"path": REL_PATH, "content": NEW_TEXT, "append": true});
-        let json = permission_json(WRITE_TOOL, Some(&input), dir.path());
+        let json = permission_json(WRITE_TOOL, Some(&input), dir.path()).await;
         assert_eq!(json["content"][0]["oldText"], OLD_TEXT);
         assert_eq!(
             json["content"][0]["newText"],
@@ -953,14 +1021,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn write_permission_skips_the_diff_for_an_oversized_file() {
+    #[tokio::test]
+    async fn write_permission_skips_the_diff_for_an_oversized_file() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(REL_PATH);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "x".repeat(MAX_DIFF_OLD_TEXT_BYTES as usize + 1)).unwrap();
 
-        let json = write_permission_json(dir.path());
+        let json = write_permission_json(dir.path()).await;
         assert!(json["content"].is_null(), "{json}");
         assert_eq!(json["rawInput"]["content"], NEW_TEXT);
     }
@@ -968,20 +1036,20 @@ mod tests {
     /// A FIFO reads as empty metadata and then blocks until someone writes to
     /// it, and no test can create one on Windows, so a directory stands in for
     /// everything that is not a regular file.
-    #[test]
-    fn write_permission_skips_the_diff_for_a_path_that_is_not_a_regular_file() {
+    #[tokio::test]
+    async fn write_permission_skips_the_diff_for_a_path_that_is_not_a_regular_file() {
         let dir = TempDir::new().unwrap();
         fs::create_dir_all(dir.path().join(REL_PATH)).unwrap();
 
-        let json = write_permission_json(dir.path());
+        let json = write_permission_json(dir.path()).await;
         assert!(json["content"].is_null(), "{json}");
     }
 
     /// A cache miss must not regress the dialog: it keeps the scope title it
     /// has always had.
-    #[test]
-    fn permission_update_without_cached_input_is_title_only() {
-        let json = permission_json(WRITE_TOOL, None, Path::new(CWD));
+    #[tokio::test]
+    async fn permission_update_without_cached_input_is_title_only() {
+        let json = permission_json(WRITE_TOOL, None, Path::new(CWD)).await;
         assert_eq!(json["toolCallId"], PERMISSION_ID);
         assert_eq!(json["title"], PERMISSION_TITLE);
         for field in ["kind", "locations", "rawInput", "content"] {

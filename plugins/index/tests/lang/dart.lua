@@ -101,3 +101,49 @@ class A<T> {
     "asyncMethod<T>() Future<T>",
   })
 end)
+
+case("dart_doc_comments_extend_the_range", function()
+  local src = [==[
+/// Line doc
+/// second line
+String foo() => "";
+
+/** Block doc */
+int bar() => 1;
+
+// plain comment
+int plain() => 2;
+]==]
+  local out = idx(src, "dart")
+  has(out, {
+    "foo() String [1-3]",
+    "bar() int [5-6]",
+    "plain() int [9]",
+  })
+end)
+
+case("dart_extensions_enums_and_field_lists", function()
+  local src = [==[
+extension on int {
+  int twice() => this * 2;
+}
+
+enum Slot<T> { first, second }
+
+class Pair {
+  static const int low = 1, high = 2;
+  Pair.of(this.left) : right = 0;
+  bool operator ==(Object other) => true;
+}
+]==]
+  local out = idx(src, "dart")
+  has(out, {
+    "  extension _ [1-3]",
+    "    twice() int [2]",
+    "  enum Slot<T> [5]",
+    "    low int [8]",
+    "    high int [8]",
+    "    Pair.of(this.left) [9]",
+    "    bool operator ==(Object other) [10]",
+  })
+end)

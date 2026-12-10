@@ -7,10 +7,13 @@
 
 use std::{io, time::Duration};
 
-use isahc::{AsyncReadResponseExt, error::ErrorKind as HttpErrorKind};
+use reqwest::Response;
 use serde_json::Value;
+use tokio::sync::mpsc::error::SendError;
 
 use crate::{
+    headers::HeaderError,
+    http::{error_chain, is_connect_failure},
     providers::opencode::{self, NonLoginError},
     retry::RetryKind,
 };
@@ -33,6 +36,13 @@ const RETRY_AFTER_HEADER: &str = "retry-after";
 /// Responses implementation spells the rejection with a different `code`, so
 /// the field is the only stable part of the answer.
 const REASONING_SUMMARY_PARAM: &str = "reasoning.summary";
+const THINKING_DISPLAY_PARAM: &str = "thinking.display";
+/// How a server refuses a body it will not take. OpenAI, Azure and LiteLLM
+/// answer 400, and servers that validate with pydantic, like vLLM, answer 422.
+/// Auth, permission, billing and routing failures have statuses of their own,
+/// and nothing in the body causes them. There is no 413 here because every
+/// 413 reads as an overflow.
+const BODY_REFUSED_STATUSES: [u16; 2] = [400, 422];
 
 /// Why a provider refused a request for size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,10 +126,8 @@ pub enum AgentError {
     Tool { tool: String, message: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error("http: {0}")]
-    Http(#[from] isahc::Error),
-    #[error("http request: {0}")]
-    HttpRequest(#[from] isahc::http::Error),
+    #[error("http: {}", error_chain(.0))]
+    Http(reqwest::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("channel send failed")]
@@ -157,7 +165,6 @@ pub enum ErrorProjection {
     Http {
         connect_failure: bool,
     },
-    HttpRequest,
     Json,
     Channel,
     Cancelled,
@@ -186,7 +193,6 @@ impl AgentError {
             Self::Http(e) => ErrorProjection::Http {
                 connect_failure: is_connect_failure(e),
             },
-            Self::HttpRequest(_) => ErrorProjection::HttpRequest,
             Self::Json(_) => ErrorProjection::Json,
             Self::Channel => ErrorProjection::Channel,
             Self::Cancelled => ErrorProjection::Cancelled,
@@ -225,8 +231,7 @@ impl AgentError {
             | Self::Channel
             | Self::Json(_)
             | Self::Cancelled
-            | Self::EmptySummary
-            | Self::HttpRequest(_) => None,
+            | Self::EmptySummary => None,
         }
     }
 
@@ -320,6 +325,22 @@ impl AgentError {
         matches!(self, Self::Api { status: 400, message, .. } if message.contains(THINKING_UNBOUND))
     }
 
+    /// The endpoint does not take `thinking.display: "updates"`, like a
+    /// gateway that drops the beta header that enables it.
+    pub fn is_display_updates_refused(&self) -> bool {
+        matches!(self, Self::Api { status, message, .. } if BODY_REFUSED_STATUSES.contains(status) && message.contains(THINKING_DISPLAY_PARAM))
+    }
+
+    /// The server will not take the body as it is, and none of the narrower
+    /// checks knows why, so sending it again fails the same way every time.
+    /// Overflow and unbound thinking are refusals too, but each has its own
+    /// fix, so they stay out of here.
+    pub fn is_body_refused(&self) -> bool {
+        matches!(self, Self::Api { status, .. } if BODY_REFUSED_STATUSES.contains(status))
+            && !self.is_context_overflow()
+            && !self.is_thinking_unbound()
+    }
+
     pub fn is_auth_error(&self) -> bool {
         matches!(self, Self::Api { status: 401, .. }) && self.non_login_error().is_none()
     }
@@ -340,6 +361,23 @@ impl AgentError {
     /// reprints the same message until the user cancels.
     fn is_quota_exhausted(&self) -> bool {
         self.non_login_error().is_some_and(|error| error.is_quota)
+    }
+
+    /// Every server words the refusal its own way (`parameters: ['thinking']`,
+    /// `argument supplied: thinking`, `["body","thinking"]`), so we look for
+    /// the name as a whole word. `-` and `_` count as part of a word, or the
+    /// `kimi-k2-thinking` model id that servers echo back would match too.
+    pub fn rejects_param(&self, param: &str) -> bool {
+        let Self::Api {
+            status, message, ..
+        } = self
+        else {
+            return false;
+        };
+        BODY_REFUSED_STATUSES.contains(status)
+            && message
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+                .any(|word| word == param)
     }
 
     pub fn is_unsupported_reasoning_summary(&self) -> bool {
@@ -390,7 +428,6 @@ impl AgentError {
             Self::Http(e) if is_connect_failure(e) => CONNECT_FAILED_MESSAGE.into(),
             Self::Http(_) => NETWORK_ERROR_MESSAGE.into(),
             Self::Timeout { .. } => "stream timed out, retrying".into(),
-            Self::HttpRequest(e) => format!("request error: {e}"),
             Self::Json(_) => "received an invalid response from the API".into(),
             Self::Channel => "internal error, try again".into(),
             Self::Cancelled => "cancelled".into(),
@@ -398,21 +435,23 @@ impl AgentError {
         }
     }
 
-    pub async fn from_response(mut response: isahc::Response<isahc::AsyncBody>) -> Self {
+    pub async fn from_response(response: Response) -> Self {
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
         let body = response
             .text()
             .await
             .unwrap_or_else(|_| UNREADABLE_BODY_MESSAGE.into());
         Self::from_parts(
-            response.status().as_u16(),
-            |name| response.headers().get(name).and_then(|v| v.to_str().ok()),
+            status,
+            |name| headers.get(name).and_then(|v| v.to_str().ok()),
             body,
         )
     }
 
     /// The one classifier for a failed HTTP exchange, built from what any
     /// client can hand over: the status, a header lookup by lowercase name,
-    /// and the body text. [`Self::from_response`] is this over isahc, and a
+    /// and the body text. [`Self::from_response`] is this over reqwest, and a
     /// plugin's `maki.net` response reaches it through the same parts, so a
     /// failure reads the same whichever side made the request.
     pub fn from_parts<'a>(
@@ -453,8 +492,8 @@ impl AgentError {
     }
 }
 
-impl<T> From<flume::SendError<T>> for AgentError {
-    fn from(_: flume::SendError<T>) -> Self {
+impl<T> From<SendError<T>> for AgentError {
+    fn from(_: SendError<T>) -> Self {
         Self::Channel
     }
 }
@@ -469,22 +508,28 @@ impl From<maki_storage::StorageError> for AgentError {
     }
 }
 
-/// Nothing answered at the other end, either because no socket is listening or
-/// because the host name does not resolve. isahc folds a refused connection and
-/// a dead provider edge into the same `ConnectionFailed`, and telling them
-/// apart is not possible from here.
-///
-/// `ErrorKind::Timeout` stays out: it covers both an expired connect timeout
-/// and a stall on a stream that was already flowing, which want opposite
-/// budgets, and the error alone cannot say which happened. So it retries as
-/// [`RetryKind::Transient`], unbounded, and a blackholed SYN keeps trying where
-/// a refused port gives up in seconds. Splitting the two means tracking whether
-/// any byte ever arrived.
-fn is_connect_failure(e: &isahc::Error) -> bool {
-    matches!(
-        e.kind(),
-        HttpErrorKind::ConnectionFailed | HttpErrorKind::NameResolution
-    )
+/// A header someone wrote that cannot go on a request, named in the message.
+impl From<HeaderError> for AgentError {
+    fn from(e: HeaderError) -> Self {
+        Self::Config {
+            message: e.to_string(),
+        }
+    }
+}
+
+/// The only way a reqwest error enters the type. The URL goes first: a key in
+/// the query (Gemini's model listing) would otherwise reach maki.log through
+/// `error = %e`. A request that cannot be built, from a malformed URL or a
+/// header value the wire cannot carry, is a config mistake that no retry fixes.
+impl From<reqwest::Error> for AgentError {
+    fn from(e: reqwest::Error) -> Self {
+        if e.is_builder() {
+            return Self::Config {
+                message: format!("request error: {}", error_chain(&e)),
+            };
+        }
+        Self::Http(e.without_url())
+    }
 }
 
 /// Only the delta-seconds form ("30", "60"). The HTTP-date form is legal but
@@ -502,16 +547,28 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, mem::discriminant};
+    use std::{collections::HashSet, mem::discriminant, sync::Arc};
 
     use maki_config::DEFAULT_MAX_RETRIES;
+    use reqwest::{
+        Client, ClientBuilder,
+        dns::{Name, Resolve, Resolving},
+    };
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::*;
     use crate::{
-        providers::opencode::{NON_LOGIN_FALLBACK_MESSAGE, QUOTA_FALLBACK_MESSAGE},
+        providers::{
+            client_builder,
+            opencode::{NON_LOGIN_FALLBACK_MESSAGE, QUOTA_FALLBACK_MESSAGE},
+        },
         retry::{RetryPolicy, RetryState},
+    };
+
+    use crate::test_support::transport::{
+        LOOPBACK_HOST, QUERY_SECRET, UNRESOLVABLE_HOST, URL_MARKER, closed_port, hangup_port,
+        plain_http_port,
     };
 
     const QUOTA_MESSAGE: &str = "Weekly usage limit reached. Resets in 3 hours.";
@@ -523,6 +580,64 @@ mod tests {
     /// Retry budgets are what these tests measure, so the key walk must not add
     /// attempts of its own.
     const ONE_KEY: usize = 1;
+    const CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
+    const REQUEST_ERROR_PREFIX: &str = "request error: ";
+
+    struct NeverResolves;
+
+    impl Resolve for NeverResolves {
+        fn resolve(&self, _: Name) -> Resolving {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// The shell's proxy is left out, so the request goes where the test points it.
+    async fn failed_request(url: &str, builder: ClientBuilder) -> reqwest::Error {
+        let client = builder.no_proxy().build().unwrap();
+        client.get(url).send().await.unwrap_err()
+    }
+
+    async fn refused() -> reqwest::Error {
+        failed_request(
+            &format!("http://{LOOPBACK_HOST}:{}/", closed_port()),
+            client_builder(),
+        )
+        .await
+    }
+
+    async fn unresolved() -> reqwest::Error {
+        failed_request(&format!("https://{UNRESOLVABLE_HOST}/"), client_builder()).await
+    }
+
+    async fn connect_timeout() -> reqwest::Error {
+        failed_request(
+            &format!("https://{UNRESOLVABLE_HOST}/"),
+            client_builder()
+                .dns_resolver(Arc::new(NeverResolves))
+                .connect_timeout(CONNECT_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn hung_up() -> reqwest::Error {
+        failed_request(
+            &format!("http://{LOOPBACK_HOST}:{}/", hangup_port()),
+            client_builder(),
+        )
+        .await
+    }
+
+    async fn tls_failure() -> reqwest::Error {
+        failed_request(
+            &format!("https://{LOOPBACK_HOST}:{}/", plain_http_port()),
+            client_builder(),
+        )
+        .await
+    }
+
+    fn builder() -> reqwest::Error {
+        Client::new().get(INVALID_URI).build().unwrap_err()
+    }
 
     fn api(status: u16) -> AgentError {
         AgentError::api(status, "")
@@ -553,6 +668,21 @@ mod tests {
             expected
         );
         assert!(!api(400).is_unsupported_reasoning_summary());
+    }
+
+    const THINKING_PARAM: &str = "thinking";
+
+    #[test_case(400, r#"{"error":{"message":"litellm.UnsupportedParamsError: azure does not support parameters: ['thinking'], for model=gpt-5.6-terra."}}"#, true ; "litellm")]
+    #[test_case(400, r#"{"error":{"message":"Unrecognized request argument supplied: thinking","param":null}}"#, true ; "azure_openai")]
+    #[test_case(422, r#"{"detail":[{"type":"extra_forbidden","loc":["body","thinking"]}]}"#, true ; "pydantic_extra_forbidden")]
+    #[test_case(400, r#"{"error":{"message":"model kimi-k2-thinking does not exist"}}"#, false ; "model_id_containing_the_name")]
+    #[test_case(400, r#"{"error":{"message":"unknown field reasoning_thinking_budget"}}"#, false ; "longer_field_name")]
+    #[test_case(500, r#"{"error":{"message":"unsupported parameter: thinking"}}"#, false ; "server_error")]
+    fn rejects_param_finds_the_name_as_a_token(status: u16, body: &str, expected: bool) {
+        assert_eq!(
+            api_msg(status, body).rejects_param(THINKING_PARAM),
+            expected
+        );
     }
 
     fn opencode_body(error_type: &str, message: &str) -> String {
@@ -680,16 +810,22 @@ mod tests {
             .count() as u32
     }
 
-    /// A dead provider edge and a local server nobody started both land in
-    /// `ConnectionFailed`, so the run has to give up on it, while a failure on
+    /// A dead provider edge and a local server nobody started both read as
+    /// nothing answering, so the run has to give up on it, while a failure on
     /// a connection that was made is the network being the network and is
-    /// waited out.
-    #[test_case(HttpErrorKind::ConnectionFailed, DEFAULT_MAX_RETRIES ; "a_refused_connection_gives_up")]
-    #[test_case(HttpErrorKind::NameResolution, DEFAULT_MAX_RETRIES   ; "an_unresolvable_host_gives_up")]
-    #[test_case(HttpErrorKind::Io, ROUNDS                            ; "a_read_error_keeps_retrying")]
-    #[test_case(HttpErrorKind::TlsEngine, ROUNDS                     ; "a_tls_failure_keeps_retrying")]
-    fn a_transport_failure_is_waited_out_only_once_connected(kind: HttpErrorKind, expected: u32) {
-        assert_eq!(retries_granted(&AgentError::Http(kind.into())), expected);
+    /// waited out. A connect timeout reads the same as a stall, so it is
+    /// waited out too.
+    #[test_case(refused, DEFAULT_MAX_RETRIES     ; "a_refused_connection_gives_up")]
+    #[test_case(unresolved, DEFAULT_MAX_RETRIES  ; "an_unresolvable_host_gives_up")]
+    #[test_case(tls_failure, DEFAULT_MAX_RETRIES ; "a_tls_failure_gives_up")]
+    #[test_case(hung_up, ROUNDS                  ; "a_hangup_keeps_retrying")]
+    #[test_case(connect_timeout, ROUNDS          ; "a_connect_timeout_keeps_retrying")]
+    #[tokio::test]
+    async fn a_transport_failure_is_waited_out_only_once_connected(
+        error: impl AsyncFn() -> reqwest::Error,
+        expected: u32,
+    ) {
+        assert_eq!(retries_granted(&AgentError::from(error().await)), expected);
     }
 
     #[test_case(io::ErrorKind::ConnectionRefused, DEFAULT_MAX_RETRIES ; "a_refused_socket_gives_up")]
@@ -698,10 +834,37 @@ mod tests {
         assert_eq!(retries_granted(&AgentError::Io(kind.into())), expected);
     }
 
-    #[test_case(HttpErrorKind::ConnectionFailed, CONNECT_FAILED_MESSAGE ; "connect_failure_names_the_server")]
-    #[test_case(HttpErrorKind::TlsEngine, NETWORK_ERROR_MESSAGE         ; "other_transport_blames_the_network")]
-    fn user_message_transport(kind: HttpErrorKind, expected: &str) {
-        assert_eq!(AgentError::Http(kind.into()).user_message(), expected);
+    #[test_case(refused, CONNECT_FAILED_MESSAGE        ; "connect_failure_names_the_server")]
+    #[test_case(hung_up, NETWORK_ERROR_MESSAGE         ; "other_transport_blames_the_network")]
+    #[tokio::test]
+    async fn user_message_transport(error: impl AsyncFn() -> reqwest::Error, expected: &str) {
+        assert_eq!(AgentError::from(error().await).user_message(), expected);
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_built_is_a_config_error() {
+        let error = AgentError::from(builder());
+        assert_eq!(error.projection(), ErrorProjection::Config);
+        assert_eq!(error.retry_kind(), None);
+        assert!(
+            error.user_message().starts_with(REQUEST_ERROR_PREFIX),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_leaves_out_the_url() {
+        let transport = failed_request(
+            &format!("https://{UNRESOLVABLE_HOST}/?key={QUERY_SECRET}"),
+            client_builder(),
+        )
+        .await;
+        let error = AgentError::from(transport);
+        let message = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(!message.contains(QUERY_SECRET), "{message}");
+        assert!(!message.contains(URL_MARKER), "{message}");
+        assert!(!debug.contains(QUERY_SECRET), "{debug}");
     }
 
     #[test_case("30", Some(Duration::from_secs(30)) ; "delta_seconds")]
@@ -790,6 +953,26 @@ mod tests {
         assert!(!err.is_retryable() || status >= 500);
     }
 
+    #[test_case(400, "thinking.display: Input should be 'summarized' or 'omitted'", true ; "invalid_value")]
+    #[test_case(422, "thinking.display: Extra inputs are not permitted", true ; "unprocessable")]
+    #[test_case(400, "messages.3.content.0.thinking.signature: invalid", false ; "other_thinking_field")]
+    #[test_case(500, "thinking.display: overloaded", false ; "server_error")]
+    fn is_display_updates_refused(status: u16, message: &str, expected: bool) {
+        assert_eq!(
+            api_msg(status, message).is_display_updates_refused(),
+            expected
+        );
+    }
+
+    #[test_case(400, PLAIN_MESSAGE, true             ; "bad_request")]
+    #[test_case(422, PLAIN_MESSAGE, true             ; "unprocessable")]
+    #[test_case(403, PLAIN_MESSAGE, false            ; "forbidden")]
+    #[test_case(400, OVERFLOW_MESSAGE, false         ; "overflow")]
+    #[test_case(400, THINKING_UNBOUND_MESSAGE, false ; "thinking_unbound")]
+    fn is_body_refused(status: u16, message: &str, expected: bool) {
+        assert_eq!(api_msg(status, message).is_body_refused(), expected);
+    }
+
     #[test]
     fn context_overflow_is_not_retryable() {
         let err = api_msg(400, "request exceeds the available context size");
@@ -824,7 +1007,7 @@ mod tests {
 
     /// One sample per `AgentError` variant. A new variant means a new sample
     /// in [`corpus`] and a bump here, or the corpus quietly stops covering it.
-    const VARIANT_COUNT: usize = 11;
+    const VARIANT_COUNT: usize = 10;
     /// One status per branch the answers below split on: refused for size
     /// (400, 413), stale token (401), dead key but live account (403), rate
     /// limit (429), server trouble (500). The rest behave like one of these.
@@ -842,7 +1025,7 @@ mod tests {
 
     /// Every variant, and for `Api` every wording and status the answers are
     /// known to turn on, crossed with both `Retry-After` shapes.
-    fn corpus() -> Vec<AgentError> {
+    async fn corpus() -> Vec<AgentError> {
         let quota = opencode_body("GoUsageLimitError", QUOTA_MESSAGE);
         let model = opencode_body("ModelError", MODEL_MESSAGE);
         let messages = [
@@ -877,12 +1060,7 @@ mod tests {
             .map(|kind| AgentError::Io(kind.into())),
         );
         corpus.extend(
-            [
-                HttpErrorKind::ConnectionFailed,
-                HttpErrorKind::NameResolution,
-                HttpErrorKind::TlsEngine,
-            ]
-            .map(|kind| AgentError::Http(kind.into())),
+            [refused().await, unresolved().await, tls_failure().await].map(AgentError::Http),
         );
         corpus.extend([
             AgentError::Config {
@@ -892,11 +1070,6 @@ mod tests {
                 tool: TOOL_NAME.into(),
                 message: PLAIN_MESSAGE.into(),
             },
-            AgentError::HttpRequest(
-                isahc::http::Uri::try_from(INVALID_URI)
-                    .expect_err("a malformed uri")
-                    .into(),
-            ),
             AgentError::Json(
                 serde_json::from_str::<Value>(INVALID_JSON).expect_err("truncated json"),
             ),
@@ -918,6 +1091,7 @@ mod tests {
         quota_exhausted: bool,
         auth_error: bool,
         thinking_unbound: bool,
+        body_refused: bool,
         rotate_key: bool,
     }
 
@@ -930,6 +1104,7 @@ mod tests {
                 quota_exhausted: error.is_quota_exhausted(),
                 auth_error: error.is_auth_error(),
                 thinking_unbound: error.is_thinking_unbound(),
+                body_refused: error.is_body_refused(),
                 rotate_key: error.should_rotate_key(),
             }
         }
@@ -938,13 +1113,13 @@ mod tests {
     /// Why [`AgentError::projection`] earns its keep: the answers above are a
     /// function of the projection, so a replay golden that pins the projection
     /// pins the behaviour, and no provider needs retry fixtures of its own.
-    #[test]
-    fn equal_projections_agree_on_every_observable() {
+    #[tokio::test]
+    async fn equal_projections_agree_on_every_observable() {
         let mut seen: Vec<(ErrorProjection, Observables)> = Vec::new();
         let mut variants = HashSet::new();
         let mut shared_projections = false;
 
-        for error in corpus() {
+        for error in corpus().await {
             variants.insert(discriminant(&error));
             let projection = error.projection();
             let observed = Observables::of(&error);

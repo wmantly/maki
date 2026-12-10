@@ -4,33 +4,41 @@
 pub(crate) mod bedrock;
 pub(crate) mod shared;
 
+use std::str::from_utf8;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use flume::Sender;
-use futures_lite::io::{AsyncBufReadExt, BufReader};
-use isahc::{AsyncReadResponseExt, HttpClient, Request};
+use futures::TryStreamExt;
+use maki_storage::blocking;
 use maki_storage::id::SessionRef;
+use reqwest::header::HeaderValue;
+use reqwest::{Client, Method, Request, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::debug;
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::{debug, warn};
 use url::Url;
 
+use maki_config::ThinkingDisplay;
 use maki_config::providers::Protocol;
 
+use crate::headers::header_value;
 use crate::model::{Model, ModelFamily};
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::aperture::NO_PATH_PREFIX;
 use crate::spec::{
     ApertureRoute, AuthDoc, Build, CatalogDoc, GeneratedDocs, LoginConfig, Native, ProviderSpec,
+    sends_as_chosen,
 };
 use crate::{
     AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse, UsageLimit,
 };
 
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts};
+use super::codec::SessionCarrier;
+use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, Timeouts};
 
-const API_VERSION: &str = "2023-06-01";
+pub(crate) const API_VERSION: &str = "2023-06-01";
 const API_ORIGIN: &str = "https://api.anthropic.com";
 const API_HOST: &str = "api.anthropic.com";
 const MESSAGES_PATH: &str = "/v1/messages";
@@ -39,6 +47,9 @@ const USAGE_PATH: &str = "/api/oauth/usage";
 const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+const DISPLAY_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
+const BETA_HEADER: &str = "anthropic-beta";
+const BETA_SEPARATOR: &str = ",";
 const MONEY_EXPONENT: u32 = 2;
 const LABEL_SESSION: &str = "Current session";
 const LABEL_WEEK_ALL: &str = "Current week (all models)";
@@ -60,14 +71,15 @@ const BEDROCK_NOTE: &str = r#"#### Amazon Bedrock
 
 If you already use Claude through AWS Bedrock, you can point Maki at it instead of the direct Anthropic API. Set `CLAUDE_CODE_USE_BEDROCK=1` and Maki will route all Anthropic requests through Bedrock. The same models, the same features, just a different door.
 
-You will need `AWS_REGION` and one of the following for auth:
+The region comes from `AWS_REGION`, then `AWS_DEFAULT_REGION`, then your AWS profile, and falls back to `us-east-1`. Auth uses the first of these that is set:
 
 | Method | Env vars |
 |--------|----------|
-| IAM credentials | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (and optionally `AWS_SESSION_TOKEN`) |
-| Credentials file | `AWS_PROFILE` (defaults to `default`), reads `~/.aws/credentials` |
 | Bearer token | `AWS_BEARER_TOKEN_BEDROCK` |
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, useful behind a proxy that handles auth) |
+| AWS credentials | The AWS SDK's default chain: `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE` (static keys, SSO, `credential_process`, assumed roles, `aws login`), web identity, container and instance credentials |
+
+Temporary AWS credentials are refreshed 5 minutes before they expire. After `aws sso login`, the next request picks up the new session.
 
 You can override the model with `ANTHROPIC_MODEL` and the endpoint with `ANTHROPIC_BEDROCK_BASE_URL`. These env var names match Claude Code, so if you were already using Bedrock there, the same setup works here."#;
 
@@ -78,7 +90,10 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     family: ModelFamily::Claude,
     supports_thinking: true,
     supports_deferred_tools: true,
+    sends_thinking: sends_as_chosen,
+    thinking_fields_fallback: |_| None,
     accepts_arbitrary_models: false,
+    catalog_is_authoritative: false,
     fallback_max_output: Some(128_000),
     fallback_context_window: 200_000,
     models_toml: include_str!("../../../models/anthropic.toml"),
@@ -111,7 +126,7 @@ inventory::submit!(SPEC.config_row());
 
 fn create(timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
     if bedrock::is_enabled() {
-        Ok(Box::new(bedrock::Bedrock::new(timeouts)?))
+        Ok(Box::new(bedrock::Bedrock::new(timeouts)))
     } else {
         Ok(Box::new(Anthropic::new(timeouts)?))
     }
@@ -321,14 +336,46 @@ fn is_anthropic_api(base_url: &str) -> bool {
 
 /// Subscription quota only exists for OAuth tokens against the real Anthropic
 /// API; API keys and anthropic-protocol third-party endpoints have none.
+/// [`ResolvedAuth::finish`], except that `anthropic-beta` is a list: the betas
+/// the credentials or `[<slug>.headers]` name join the ones this request needs
+/// (fast mode, 1M context, deferred tools...) instead of replacing them.
+fn finish(
+    auth: &ResolvedAuth,
+    builder: RequestBuilder,
+    betas: &[&str],
+) -> Result<Request, AgentError> {
+    let mut request = auth.finish(builder)?;
+    let merged = merge_betas(betas, request.headers().get(BETA_HEADER));
+    if !merged.is_empty() {
+        let value = header_value(BETA_HEADER, &merged)?;
+        request.headers_mut().insert(BETA_HEADER, value);
+    }
+    Ok(request)
+}
+
+fn merge_betas(betas: &[&str], configured: Option<&HeaderValue>) -> String {
+    let configured = configured
+        .and_then(|value| from_utf8(value.as_bytes()).ok())
+        .unwrap_or_default();
+    let mut merged: Vec<&str> = Vec::new();
+    for beta in betas
+        .iter()
+        .copied()
+        .chain(configured.split(BETA_SEPARATOR).map(str::trim))
+    {
+        if !beta.is_empty() && !merged.contains(&beta) {
+            merged.push(beta);
+        }
+    }
+    merged.join(BETA_SEPARATOR)
+}
+
 fn usage_eligible(
     auth: &super::ResolvedAuth,
     fallback_base_url: Option<&str>,
     configured_override: Option<&str>,
 ) -> bool {
-    auth.headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+    auth.header(super::AUTHORIZATION_HEADER).is_some()
         && auth
             .base_url
             .as_deref()
@@ -352,10 +399,11 @@ fn resolve_auth_from_key(
 }
 
 pub struct Anthropic {
-    client: HttpClient,
+    client: Client,
     auth: Arc<Mutex<super::ResolvedAuth>>,
     key_pool: Option<KeyPool>,
     system_prefix: Option<String>,
+    session_id: SessionCarrier,
     stream_timeout: Duration,
     /// Env / `providers.toml` / inventory default, resolved once at construction.
     /// Reused by key rotation / reload so they do not re-parse providers.toml.
@@ -363,6 +411,9 @@ pub struct Anthropic {
     /// Where a codec caller sends requests when its auth carries no origin.
     /// Kept out of the auth cell, because an origin there outranks the user's.
     fallback_base_url: Option<String>,
+    /// A gateway that drops the beta header refuses `updates` on every request,
+    /// so after the first refusal we stop paying a failed round trip per turn.
+    updates_refused: AtomicBool,
 }
 
 impl Anthropic {
@@ -376,9 +427,11 @@ impl Anthropic {
             auth: Arc::new(Mutex::new(resolved)),
             key_pool: Some(pool),
             system_prefix: None,
+            session_id: SessionCarrier::default(),
             stream_timeout: timeouts.stream,
             resolved_base_url,
             fallback_base_url: None,
+            updates_refused: AtomicBool::new(false),
         })
     }
 
@@ -391,17 +444,24 @@ impl Anthropic {
             auth,
             key_pool: None,
             system_prefix: None,
+            session_id: SessionCarrier::default(),
             stream_timeout: timeouts.stream,
             // Custom / dynamic callers own their base URL; treating it as the
             // anthropic override would make every third-party endpoint look
             // first party and poll `/api/oauth/usage` against it.
             resolved_base_url: None,
             fallback_base_url: None,
+            updates_refused: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
         self.system_prefix = prefix;
+        self
+    }
+
+    pub(crate) fn with_session_id(mut self, session_id: SessionCarrier) -> Self {
+        self.session_id = session_id;
         self
     }
 
@@ -419,40 +479,44 @@ impl Anthropic {
             .unwrap_or(API_ORIGIN)
     }
 
-    fn build_request(&self, method: &str, path: &str) -> isahc::http::request::Builder {
+    fn build_request(
+        &self,
+        method: Method,
+        path: &str,
+        betas: &[&str],
+    ) -> Result<Request, AgentError> {
         let auth = self.auth.lock().unwrap();
-        let url = format!("{}{path}", origin(self.base_url(&auth)));
-        auth.configure_request(
-            Request::builder()
-                .method(method)
-                .uri(url)
-                .header("anthropic-version", API_VERSION)
-                .header("user-agent", super::user_agent()),
-        )
+        finish(&auth, self.request_with(&auth, method, path), betas)
+    }
+
+    /// What maki sends on its own, for [`finish`] to go over.
+    fn request_with(&self, auth: &ResolvedAuth, method: Method, path: &str) -> RequestBuilder {
+        let url = format!("{}{path}", origin(self.base_url(auth)));
+        self.client
+            .request(method, url)
+            .header("anthropic-version", API_VERSION)
     }
 
     async fn do_stream_request(
         &self,
+        auth: &ResolvedAuth,
         body: &Value,
-        event_tx: &Sender<ProviderEvent>,
+        event_tx: &UnboundedSender<ProviderEvent>,
         betas: &[&str],
+        display: ThinkingDisplay,
     ) -> Result<StreamResponse, AgentError> {
         let json_body = serde_json::to_vec(body)?;
-        let mut builder = self
-            .build_request("POST", MESSAGES_PATH)
-            .header("content-type", "application/json");
-        if !betas.is_empty() {
-            builder = builder.header("anthropic-beta", betas.join(","));
-        }
-        let request = builder.body(json_body)?;
-        let response = self.client.send_async(request).await?;
-        let status = response.status().as_u16();
-
-        if status == 200 {
-            parse_sse(response, event_tx, self.stream_timeout).await
-        } else {
-            Err(AgentError::from_response(response).await)
-        }
+        let request = finish(
+            auth,
+            self.request_with(auth, Method::POST, MESSAGES_PATH)
+                .header("content-type", "application/json")
+                .body(json_body),
+            betas,
+        )?;
+        super::ok_sse(&self.client, request, self.stream_timeout, |body| {
+            parse_sse(body, event_tx, display)
+        })
+        .await
     }
 
     async fn do_list_models(&self) -> Result<Vec<crate::model::ModelInfo>, AgentError> {
@@ -465,13 +529,8 @@ impl Anthropic {
                 path.push_str(&format!("&after_id={cursor}"));
             }
 
-            let request = self.build_request("GET", &path).body(())?;
-            let mut response = self.client.send_async(request).await?;
-            if response.status().as_u16() != 200 {
-                return Err(AgentError::from_response(response).await);
-            }
-
-            let body_text = response.text().await?;
+            let request = self.build_request(Method::GET, &path, &[])?;
+            let body_text = super::ok_text(&self.client, request).await?;
             let page: ModelsPage = serde_json::from_str(&body_text)?;
             for m in page.data {
                 models.extend(discovered_model_infos(m));
@@ -498,9 +557,9 @@ impl Provider for Anthropic {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
-        _session_id: Option<&'a SessionRef>,
+        session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let system_blocks = if let Some(prefix) = &self.system_prefix {
@@ -524,9 +583,12 @@ impl Provider for Anthropic {
                 }]
             };
 
-            let (top_p, anthropic_api) = {
-                let auth = self.auth.lock().unwrap();
-                (auth.top_p, is_anthropic_api(self.base_url(&auth)))
+            let mut auth = self.auth.lock().unwrap().clone();
+            let anthropic_api = is_anthropic_api(self.base_url(&auth));
+            let display = if self.updates_refused.load(Ordering::Relaxed) {
+                ThinkingDisplay::Summarized
+            } else {
+                opts.display
             };
             let mut body = shared::build_request_body_with_system(
                 model,
@@ -534,7 +596,8 @@ impl Provider for Anthropic {
                 &system_blocks,
                 tools,
                 opts.thinking,
-                top_p,
+                display,
+                auth.top_p,
             );
             body["model"] = json!(shared::strip_long_context(&model.id));
             body["stream"] = json!(true);
@@ -551,9 +614,28 @@ impl Provider for Anthropic {
             if reports_block_binding(&body, anthropic_api) {
                 betas.push(BLOCK_BINDING_BETA);
             }
+            if let Some(session) = session_id {
+                self.session_id.apply(session, &mut body, &mut auth)?;
+            }
+
+            let updates = display == ThinkingDisplay::Updates;
+            if updates {
+                betas.push(DISPLAY_UPDATES_BETA);
+            }
 
             debug!(model = %model.id, num_messages = messages.len(), thinking = ?opts.thinking, ?betas, "sending API request");
-            self.do_stream_request(&body, event_tx, &betas).await
+            match self
+                .do_stream_request(&auth, &body, event_tx, &betas, display)
+                .await
+            {
+                Err(error) if updates && error.is_display_updates_refused() => {
+                    warn!(%error, model = %model.id, "thinking display updates refused, using summarized until restart");
+                    self.updates_refused.store(true, Ordering::Relaxed);
+                    self.stream_message(model, messages, system, tools, event_tx, opts, session_id)
+                        .await
+                }
+                result => result,
+            }
         })
     }
 
@@ -568,7 +650,7 @@ impl Provider for Anthropic {
             if self.key_pool.is_none() {
                 return Ok(());
             }
-            let pool = KeyPool::resolve("anthropic", ENV_VAR)?;
+            let pool = blocking(|| KeyPool::resolve("anthropic", ENV_VAR)).await?;
             *self.auth.lock().unwrap() =
                 resolve_auth_from_key(pool.current(), self.resolved_base_url.clone())?;
             debug!("reloaded Anthropic auth from env");
@@ -577,11 +659,7 @@ impl Provider for Anthropic {
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        Some(KeyRotation::new(
-            self.key_pool.as_ref()?,
-            &self.auth,
-            KeyHeader::Raw(API_KEY_HEADER),
-        ))
+        KeyRotation::over(&self.key_pool, &self.auth, KeyHeader::Raw(API_KEY_HEADER))
     }
 
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
@@ -593,15 +671,9 @@ impl Provider for Anthropic {
             ) {
                 return Ok(None);
             }
-            let request = self
-                .build_request("GET", USAGE_PATH)
-                .header("anthropic-beta", OAUTH_BETA)
-                .body(())?;
-            let mut response = self.client.send_async(request).await?;
-            if response.status().as_u16() != 200 {
-                return Err(AgentError::from_response(response).await);
-            }
-            let parsed: OauthUsage = serde_json::from_str(&response.text().await?)?;
+            let request = self.build_request(Method::GET, USAGE_PATH, &[OAUTH_BETA])?;
+            let body_text = super::ok_text(&self.client, request).await?;
+            let parsed: OauthUsage = serde_json::from_str(&body_text)?;
             Ok(Some(parsed.into()))
         })
     }
@@ -660,30 +732,19 @@ struct ModelsPage {
 }
 
 pub(crate) async fn parse_sse(
-    response: isahc::Response<isahc::AsyncBody>,
-    event_tx: &Sender<ProviderEvent>,
-    stream_timeout: Duration,
+    mut events: SseBody,
+    event_tx: &UnboundedSender<ProviderEvent>,
+    display: ThinkingDisplay,
 ) -> Result<StreamResponse, AgentError> {
-    let reader = BufReader::new(response.into_body());
-    let mut lines = reader.lines();
-    let mut parser = shared::EventParser::new();
-    let mut current_event = String::new();
-    let mut deadline = Instant::now() + stream_timeout;
+    let mut parser = shared::EventParser::new(display);
 
-    while let Some(line) = super::next_sse_line(&mut lines, &mut deadline, stream_timeout).await? {
-        if let Some(rest) = line.strip_prefix("event:") {
-            current_event = rest.strip_prefix(' ').unwrap_or(rest).to_string();
+    while let Some(event) = events.try_next().await? {
+        let Some(data) = event.data else {
             continue;
-        }
-
-        let data = match line.strip_prefix("data:") {
-            Some(d) => d.strip_prefix(' ').unwrap_or(d),
-            None => continue,
         };
 
         if parser
-            .process(&current_event, data, event_tx)
-            .await?
+            .process(event.event.as_deref().unwrap_or_default(), &data, event_tx)?
             .is_break()
         {
             break;
@@ -696,19 +757,76 @@ pub(crate) async fn parse_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Canned, serve};
+    use crate::test_support::{Canned, isolated_home, serve, sse_body, sse_event};
     use crate::{
         ContentBlock, EMPTY_RESPONSE_MARKER, InputTransformation, ProviderEvent, Role, StopReason,
-        TokenUsage,
+        ThinkingConfig, TokenUsage,
     };
+    use maki_storage::StateDir;
+    use maki_storage::auth::{ProviderCredentials, save_provider_credentials};
     use serde_json::{Value, json};
-    use shared::build_wire_messages;
-    use std::time::Duration;
+    use shared::{DISPLACED_ERROR_PREFIX, build_wire_messages};
+    use std::iter;
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
-    const TEST_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
+    const END_TURN: Canned = Canned::sse(
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+    );
+    const DISPLAY_REJECTED: Canned = Canned::json(
+        400,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.display: Input should be 'summarized' or 'omitted'"}}"#,
+    );
+    const REFUSED_THEN_LATER: &[Canned] = &[DISPLAY_REJECTED, END_TURN, END_TURN];
+
+    #[tokio::test]
+    async fn rejected_updates_fall_back_to_summarized_for_good() {
+        let (base_url, requests) = serve(REFUSED_THEN_LATER);
+        let auth = ResolvedAuth::for_test(Some(base_url), Vec::new());
+        let provider = Anthropic::with_auth(Arc::new(Mutex::new(auth)), Timeouts::default());
+        let model = Model::from_spec("anthropic/claude-sonnet-5-5").unwrap();
+        let opts = RequestOptions {
+            thinking: ThinkingConfig::Adaptive,
+            display: ThinkingDisplay::Updates,
+            ..Default::default()
+        };
+        let (tx, _rx) = unbounded_channel();
+        let messages = [Message::user("hi".to_owned())];
+        for _ in 0..2 {
+            provider
+                .stream_message(&model, &messages, "", &json!([]), &tx, opts, None)
+                .await
+                .unwrap();
+        }
+
+        let requests = requests.lock().unwrap();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let betas = request.headers.values(BETA_HEADER).join(BETA_SEPARATOR);
+                (
+                    request.json()["thinking"]["display"].clone(),
+                    betas.contains(DISPLAY_UPDATES_BETA),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (json!("updates"), true),
+                (json!("summarized"), false),
+                (json!("summarized"), false),
+            ]
+        );
+    }
+
     const THIRD_PARTY_BASE_URL: &str = "https://proxy.example.com/v1/messages";
+    const FIRST_SAVED_KEY: &str = "sk-saved-before";
+    const LATER_SAVED_KEY: &str = "sk-saved-after";
+    const ENV_KEY: &str = "sk-env";
     const THINKING_SIGNATURE: &str = "sig";
+    const PARSE_ERROR: &str = "expected value at line 1 column 12";
+    const UNKNOWN_BLOCK_TYPE: &str = "server_tool_use";
 
     const USAGE_BODY: &str = r#"{
         "five_hour": {"utilization": 14.0, "resets_at": "2026-02-06T22:00:00+00:00"},
@@ -789,6 +907,33 @@ mod tests {
         assert_eq!(usage.limits[0].reset_at, None);
     }
 
+    const EXTRA_BETA: &str = "files-api-2025-04-14";
+    const SPACED_BETAS: &str = " files-api-2025-04-14 ,oauth-2025-04-20,";
+
+    #[test_case(&[FAST_MODE_BETA], Some(OAUTH_BETA), &[FAST_MODE_BETA, OAUTH_BETA] ; "credential_beta_joins_makis")]
+    #[test_case(&[OAUTH_BETA, FAST_MODE_BETA], Some(SPACED_BETAS), &[OAUTH_BETA, FAST_MODE_BETA, EXTRA_BETA] ; "shared_beta_sent_once")]
+    #[test_case(&[], Some(OAUTH_BETA), &[OAUTH_BETA] ; "credential_beta_alone")]
+    #[test_case(&[FAST_MODE_BETA], None, &[FAST_MODE_BETA] ; "makis_beta_alone")]
+    #[test_case(&[], None, &[] ; "no_beta_no_header")]
+    fn betas_go_out_in_one_header(betas: &[&str], credential: Option<&str>, expected: &[&str]) {
+        let headers = credential
+            .map(|beta| (BETA_HEADER.to_owned(), beta.to_owned()))
+            .into_iter()
+            .collect();
+        let auth = ResolvedAuth::for_test(None, headers);
+
+        let request = finish(&auth, Client::new().post(API_ORIGIN), betas).unwrap();
+
+        let sent: Vec<_> = request.headers().get_all(BETA_HEADER).iter().collect();
+        let line = expected.join(BETA_SEPARATOR);
+        let expected: Vec<&str> = if expected.is_empty() {
+            Vec::new()
+        } else {
+            vec![&line]
+        };
+        assert_eq!(sent, expected);
+    }
+
     #[test_case("Authorization", None, true ; "bearer_default_url_eligible")]
     #[test_case("authorization", Some("https://api.anthropic.com/v1/messages"), true ; "bearer_anthropic_url_eligible")]
     #[test_case("authorization", Some("https://api.anthropic.com"), true ; "bearer_anthropic_origin_eligible")]
@@ -820,8 +965,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn reload_auth_keeps_caller_owned_credentials() {
+    #[tokio::test]
+    async fn reload_auth_keeps_caller_owned_credentials() {
         let headers = vec![("authorization".to_owned(), "Bearer gateway".to_owned())];
         let auth = crate::providers::ResolvedAuth::for_test(None, headers.clone());
         let provider = Anthropic::with_auth(
@@ -829,8 +974,40 @@ mod tests {
             crate::providers::Timeouts::default(),
         )
         .with_fallback_base_url(Some(THIRD_PARTY_BASE_URL.into()));
-        smol::block_on(provider.reload_auth()).unwrap();
-        assert_eq!(provider.auth.lock().unwrap().headers, headers);
+        provider.reload_auth().await.unwrap();
+        assert_eq!(provider.auth.lock().unwrap().header_list(), headers);
+    }
+
+    fn save_key(key: &str) {
+        let creds = ProviderCredentials {
+            api_key: key.into(),
+            host: None,
+        };
+        save_provider_credentials(&StateDir::resolve().unwrap(), SLUG, &creds).unwrap();
+    }
+
+    #[test_case(None, LATER_SAVED_KEY ; "key_saved_after_construction")]
+    #[test_case(Some(ENV_KEY), ENV_KEY ; "env_key_outranks_the_saved_one")]
+    #[tokio::test]
+    async fn reload_auth_picks_up_the_current_key(env_key: Option<&str>, expected: &str) {
+        let _home = isolated_home();
+        // SAFETY: Nextest runs each test in its own process.
+        unsafe {
+            match env_key {
+                Some(key) => std::env::set_var(ENV_VAR, key),
+                None => std::env::remove_var(ENV_VAR),
+            }
+        }
+        save_key(FIRST_SAVED_KEY);
+        let provider = Anthropic::new(Timeouts::default()).unwrap();
+        save_key(LATER_SAVED_KEY);
+
+        provider.reload_auth().await.unwrap();
+
+        assert_eq!(
+            provider.auth.lock().unwrap().header(API_KEY_HEADER),
+            Some(expected)
+        );
     }
 
     #[test_case(None, true ; "no_fallback_is_anthropic")]
@@ -869,15 +1046,9 @@ mod tests {
         assert_eq!(origin(input), expected);
     }
 
-    fn mock_response(data: impl Into<Vec<u8>>) -> isahc::Response<isahc::AsyncBody> {
-        let body = isahc::AsyncBody::from(data.into());
-        isahc::Response::builder().status(200).body(body).unwrap()
-    }
-
-    #[test]
-    fn parse_sse_text_and_usage() {
-        smol::block_on(async {
-            let sse_data = b"\
+    #[tokio::test]
+    async fn parse_sse_text_and_usage() {
+        let sse_data = b"\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":8}}}\n\
 \n\
@@ -897,36 +1068,35 @@ event: message_delta\n\
 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\
 \n\
 event: message_stop\n\
-data: {\"type\":\"message_stop\"}\n";
+data: {\"type\":\"message_stop\"}\n\n";
 
-            let (tx, rx) = flume::unbounded();
-            let resp = parse_sse(mock_response(sse_data), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
-            assert_eq!(
-                resp.usage,
-                TokenUsage {
-                    input: 42,
-                    output: 10,
-                    cache_creation: 5,
-                    cache_read: 8,
-                    cost: None,
-                }
-            );
-            assert!(
-                matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "Hello world")
-            );
-            assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
-
-            let mut deltas = Vec::new();
-            while let Ok(e) = rx.try_recv() {
-                if let ProviderEvent::TextDelta { text: t } = e {
-                    deltas.push(t);
-                }
+        assert_eq!(
+            resp.usage,
+            TokenUsage {
+                input: 42,
+                output: 10,
+                cache_creation: 5,
+                cache_read: 8,
+                cost: None,
             }
-            assert_eq!(deltas, vec!["Hello", " world"]);
-        })
+        );
+        assert!(
+            matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "Hello world")
+        );
+        assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
+
+        let mut deltas = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let ProviderEvent::TextDelta { text: t } = e {
+                deltas.push(t);
+            }
+        }
+        assert_eq!(deltas, vec!["Hello", " world"]);
     }
 
     #[test_case(
@@ -937,10 +1107,10 @@ data: {\"type\":\"message_stop\"}\n";
         r#"{"input_tokens":42,"cache_creation_input_tokens":5,"cache_read_input_tokens":8}"# ;
         "same_counts_in_message_start"
     )]
-    fn parse_sse_usage_in_message_delta(start_usage: &str) {
-        smol::block_on(async {
-            let sse_data = format!(
-                "event: message_start\n\
+    #[tokio::test]
+    async fn parse_sse_usage_in_message_delta(start_usage: &str) {
+        let sse_data = format!(
+            "event: message_start\n\
 data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{start_usage}}}}}\n\
 \n\
 event: message_delta\n\
@@ -948,24 +1118,69 @@ data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"
 \n\
 event: message_stop\n\
 data: {{\"type\":\"message_stop\"}}\n"
-            );
+        );
 
-            let (tx, _rx) = flume::unbounded();
-            let resp = parse_sse(mock_response(sse_data), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap();
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
-            assert_eq!(
-                resp.usage,
-                TokenUsage {
-                    input: 42,
-                    output: 10,
-                    cache_creation: 5,
-                    cache_read: 8,
-                    cost: None,
-                }
-            );
-        })
+        assert_eq!(
+            resp.usage,
+            TokenUsage {
+                input: 42,
+                output: 10,
+                cache_creation: 5,
+                cache_read: 8,
+                cost: None,
+            }
+        );
+    }
+
+    const COPILOT_NANO_AIU: u64 = 380_000;
+    const COPILOT_USD: f64 = 0.0000038;
+
+    #[test_case(json!({"total_nano_aiu": COPILOT_NANO_AIU}), Some(COPILOT_USD) ; "billed")]
+    #[test_case(json!({"token_details": []}), None ; "no_total")]
+    #[test_case(json!({"total_nano_aiu": COPILOT_NANO_AIU as f64}), Some(COPILOT_USD) ; "float_total")]
+    #[test_case(json!({"total_nano_aiu": "375000"}), None ; "string_total")]
+    #[test_case(json!("billed"), None ; "not_an_object")]
+    #[tokio::test]
+    async fn parse_sse_copilot_usage_prices_the_turn(copilot_usage: Value, cost: Option<f64>) {
+        let sse_data = [
+            sse_event(
+                "message_start",
+                &json!({"type": "message_start", "message": {"usage": {"input_tokens": 42}}}),
+            ),
+            sse_event(
+                "message_delta",
+                &json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 10},
+                    "copilot_usage": copilot_usage,
+                }),
+            ),
+            sse_event("message_stop", &json!({"type": "message_stop"})),
+        ]
+        .concat();
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp.usage,
+            TokenUsage {
+                input: 42,
+                output: 10,
+                cache_creation: 0,
+                cache_read: 0,
+                cost,
+            }
+        );
+        assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
     }
 
     const DROPPED_PATH: &str = "messages.1.content.0";
@@ -991,7 +1206,7 @@ data: {{\"type\":\"message_stop\"}}\n"
 
     /// `start` and `delta` are the `input_transformations` arrays of the two
     /// events. `None` leaves the field out of the delta.
-    fn parse_transformations(start: &str, delta: Option<&str>) -> StreamResponse {
+    async fn parse_transformations(start: &str, delta: Option<&str>) -> StreamResponse {
         let delta_field = delta
             .map(|list| format!(",\"input_transformations\":{list}"))
             .unwrap_or_default();
@@ -1005,18 +1220,17 @@ data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"
 event: message_stop\n\
 data: {{\"type\":\"message_stop\"}}\n"
         );
-        smol::block_on(async {
-            let (tx, _rx) = flume::unbounded();
-            parse_sse(mock_response(sse_data), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap()
-        })
+        let (tx, _rx) = unbounded_channel();
+        parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap()
     }
 
     #[test_case(None, true ; "from_message_start")]
     #[test_case(Some("[]"), false ; "fallback_delta_replaces_start")]
-    fn parse_sse_input_transformations(delta: Option<&str>, kept: bool) {
-        let resp = parse_transformations(&format!("[{}]", dropped_thinking_entry()), delta);
+    #[tokio::test]
+    async fn parse_sse_input_transformations(delta: Option<&str>, kept: bool) {
+        let resp = parse_transformations(&format!("[{}]", dropped_thinking_entry()), delta).await;
         let expected = if kept {
             vec![dropped_thinking()]
         } else {
@@ -1027,23 +1241,25 @@ data: {{\"type\":\"message_stop\"}}\n"
 
     /// The field is in beta, so one odd entry must not cost the whole event,
     /// with the usage billed and the stop reason that keeps a tool loop going.
-    #[test]
-    fn parse_sse_odd_input_transformation_keeps_the_event() {
+    #[tokio::test]
+    async fn parse_sse_odd_input_transformation_keeps_the_event() {
         let list = format!(r#"[{{"path":"p"}},{}]"#, dropped_thinking_entry());
-        let resp = parse_transformations(&list, Some(&list));
+        let resp = parse_transformations(&list, Some(&list)).await;
 
         assert_eq!(
             (resp.usage.input, resp.usage.output),
-            (STARTED_INPUT_TOKENS, DELTA_OUTPUT_TOKENS)
+            (
+                u64::from(STARTED_INPUT_TOKENS),
+                u64::from(DELTA_OUTPUT_TOKENS)
+            )
         );
         assert_eq!(resp.stop_reason, Some(StopReason::ToolUse));
         assert_eq!(resp.input_transformations, vec![dropped_thinking()]);
     }
 
-    #[test]
-    fn parse_sse_no_space_after_colon() {
-        smol::block_on(async {
-            let sse_data = b"\
+    #[tokio::test]
+    async fn parse_sse_no_space_after_colon() {
+        let sse_data = b"\
 event:message_start\n\
 data:{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\
 \n\
@@ -1057,26 +1273,22 @@ event:message_delta\n\
 data:{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\
 \n\
 event:message_stop\n\
-data:{\"type\":\"message_stop\"}\n";
+data:{\"type\":\"message_stop\"}\n\n";
 
-            let (tx, _rx) = flume::unbounded();
-            let resp = parse_sse(mock_response(sse_data), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap();
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
-            assert!(
-                matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "OK")
-            );
-            assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
-            assert_eq!(resp.usage.input, 7);
-            assert_eq!(resp.usage.output, 1);
-        })
+        assert!(matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "OK"));
+        assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(resp.usage.input, 7);
+        assert_eq!(resp.usage.output, 1);
     }
 
-    #[test]
-    fn parse_sse_tool_use() {
-        smol::block_on(async {
-            let sse_data = "\
+    #[tokio::test]
+    async fn parse_sse_tool_use() {
+        let sse_data = "\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\
 \n\
@@ -1093,27 +1305,29 @@ event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
 
-            let (tx, rx) = flume::unbounded();
-            let resp = parse_sse(mock_response(sse_data.as_bytes()), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let resp = parse_sse(
+            sse_body(sse_data.as_bytes()),
+            &tx,
+            ThinkingDisplay::Summarized,
+        )
+        .await
+        .unwrap();
 
-            let tools: Vec<_> = resp.message.tool_uses().collect();
-            assert_eq!(tools.len(), 1);
-            assert_eq!(tools[0].0, "tu_1");
-            assert_eq!(tools[0].1, "bash");
+        let tools: Vec<_> = resp.message.tool_uses().collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].0, "tu_1");
+        assert_eq!(tools[0].1, "bash");
 
-            let starts: Vec<_> = rx
-                .drain()
-                .filter_map(|e| match e {
-                    ProviderEvent::ToolUseStart { id, name } => Some((id, name)),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(starts, vec![("tu_1".to_string(), "bash".to_string())]);
-        })
+        let starts: Vec<_> = iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|e| match e {
+                ProviderEvent::ToolUseStart { id, name } => Some((id, name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, vec![("tu_1".to_string(), "bash".to_string())]);
     }
 
     fn text_block(text: &str) -> ContentBlock {
@@ -1124,6 +1338,17 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
         ContentBlock::Thinking {
             thinking: thinking.into(),
             signature: Some(THINKING_SIGNATURE.into()),
+            reasoning_id: None,
+            progress_update: false,
+        }
+    }
+
+    fn progress_update_block(thinking: &str) -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: thinking.into(),
+            signature: Some(THINKING_SIGNATURE.into()),
+            reasoning_id: None,
+            progress_update: true,
         }
     }
 
@@ -1131,6 +1356,8 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
         ContentBlock::Thinking {
             thinking: thinking.into(),
             signature: None,
+            reasoning_id: None,
+            progress_update: false,
         }
     }
 
@@ -1217,11 +1444,43 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
         ; "signed_thinking_kept"
     )]
     #[test_case(
+        vec![progress_update_block("update"), text_block("reply")],
+        json!([
+            {"type": "thinking", "thinking": "update", "signature": THINKING_SIGNATURE},
+            {"type": "text", "text": "reply"},
+        ])
+        ; "progress_update_flag_stays_local"
+    )]
+    #[test_case(
         vec![unsigned_thinking_block("summary")],
         json!([{"type": "text", "text": EMPTY_RESPONSE_MARKER}])
         ; "only_unsigned_thinking_falls_back"
     )]
     fn wire_messages_replay_only_signed_thinking(content: Vec<ContentBlock>, expected: Value) {
+        let messages = vec![message(Role::Assistant, content)];
+        let json: Value =
+            serde_json::to_value(shared::wire_messages(&messages, &json!([]))).unwrap();
+
+        assert_eq!(json[0]["content"], expected);
+    }
+
+    fn unknown_block() -> ContentBlock {
+        ContentBlock::Unknown(json!({"type": UNKNOWN_BLOCK_TYPE, "id": "srvtoolu_1"}))
+    }
+
+    /// A newer build's block is kept in history but never sent, and a message
+    /// left with nothing else becomes the stand-in, never a request error.
+    #[test_case(
+        vec![unknown_block(), text_block("reply")],
+        json!([{"type": "text", "text": "reply"}])
+        ; "unknown_skipped"
+    )]
+    #[test_case(
+        vec![unknown_block()],
+        json!([{"type": "text", "text": EMPTY_RESPONSE_MARKER}])
+        ; "only_unknown_falls_back"
+    )]
+    fn unknown_blocks_never_reach_the_wire(content: Vec<ContentBlock>, expected: Value) {
         let messages = vec![message(Role::Assistant, content)];
         let json: Value =
             serde_json::to_value(shared::wire_messages(&messages, &json!([]))).unwrap();
@@ -1292,6 +1551,24 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
         json[0]["content"].take()
     }
 
+    /// The API rejects an unknown field on a saved `tool_use` with a 400, and
+    /// the block stays in history, so one broken call would fail every later
+    /// request in the session.
+    #[test]
+    fn broken_tool_call_wire_block_omits_the_input_error() {
+        let messages = vec![message(
+            Role::Assistant,
+            vec![ContentBlock::invalid_tool_use(
+                "tu_bad",
+                "bash",
+                PARSE_ERROR.to_owned(),
+            )],
+        )];
+        let content = wire_content(&messages, &json!([]));
+        assert_eq!(content[0]["id"], "tu_bad");
+        assert_eq!(content[0].get("input_error"), None);
+    }
+
     fn set_result<F: FnOnce(&mut String, &mut bool)>(messages: &mut [Message], f: F) {
         let ContentBlock::ToolResult {
             content, is_error, ..
@@ -1338,10 +1615,9 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
 
     /// A deferred tool called straight from the catalog records its load
     /// even when the call failed.
-    #[test_case(&[DEFERRED_TOOL] ; "referenced")]
-    #[test_case(&["gone__tool"] ; "text_only")]
-    fn rebuilt_result_keeps_is_error(loaded: &[&str]) {
-        let mut messages = search_result(loaded);
+    #[test]
+    fn text_only_rebuilt_result_keeps_is_error() {
+        let mut messages = search_result(&["gone__tool"]);
         set_result(&mut messages, |_, is_error| *is_error = true);
         assert_eq!(
             wire_content(&messages, &deferred_tools())[0]["is_error"],
@@ -1349,12 +1625,31 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
         );
     }
 
-    /// The API rejects blank text blocks.
-    #[test_case(&[DEFERRED_TOOL], |content| &content[1]["text"] ; "displaced_text")]
-    #[test_case(&["gone__tool"], |content| &content[0]["content"][0]["text"] ; "in_place_text")]
-    fn empty_loading_result_replays_the_marker(loaded: &[&str], text_at: fn(&Value) -> &Value) {
+    /// Verified live: "all content must be type `text` if `is_error` is
+    /// true". The reference must stay for the retry, so the flag goes.
+    #[test]
+    fn referenced_error_moves_flag_into_displaced_text() {
+        let mut messages = search_result(&[DEFERRED_TOOL]);
+        set_result(&mut messages, |_, is_error| *is_error = true);
+        let content = wire_content(&messages, &deferred_tools());
+        assert_eq!(content[0].get("is_error"), None);
+        assert_eq!(
+            content[0]["content"],
+            json!([{"type": "tool_reference", "tool_name": DEFERRED_TOOL}])
+        );
+        assert_eq!(
+            content[1]["text"],
+            format!("{DISPLACED_ERROR_PREFIX}{SEARCH_TEXT}")
+        );
+    }
+
+    /// The API rejects blank text blocks, whitespace-only included. The
+    /// verbatim path is safe since it ships `content` as a string.
+    #[test_case(&[DEFERRED_TOOL], |content| &content[1]["text"] ; "displaced")]
+    #[test_case(&["gone__tool"], |content| &content[0]["content"][0]["text"] ; "in_place")]
+    fn blank_loading_result_replays_the_marker(loaded: &[&str], text_at: fn(&Value) -> &Value) {
         let mut messages = search_result(loaded);
-        set_result(&mut messages, |content, _| content.clear());
+        set_result(&mut messages, |content, _| *content = " \n".into());
         let content = wire_content(&messages, &deferred_tools());
         assert_eq!(text_at(&content), EMPTY_RESPONSE_MARKER);
     }
@@ -1562,7 +1857,8 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
     #[test_case(PAGE_WITHOUT_CURSOR, &["a"] ; "stops_when_has_more_without_last_id")]
     #[test_case(IGNORED_CURSOR, &["a"] ; "stops_when_server_ignores_after_id")]
     #[test_case(TWO_PAGES, &["a", "b"] ; "follows_last_id_cursor")]
-    fn list_models_pagination(script: &'static [Canned], expected: &[&str]) {
+    #[tokio::test]
+    async fn list_models_pagination(script: &'static [Canned], expected: &[&str]) {
         let (base_url, requests) = serve(script);
         let auth = crate::providers::ResolvedAuth::for_test(Some(base_url), Vec::new());
         let provider = Anthropic::with_auth(
@@ -1570,57 +1866,52 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
             crate::providers::Timeouts::default(),
         );
 
-        let models = smol::block_on(provider.list_models()).unwrap();
+        let models = provider.list_models().await.unwrap();
 
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, expected);
         assert_eq!(requests.lock().unwrap().len(), script.len());
     }
 
-    #[test]
-    fn parse_sse_overloaded_error() {
-        smol::block_on(async {
-            let input = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n";
-            let (tx, _rx) = flume::unbounded();
-            let err = parse_sse(mock_response(input), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap_err();
-            match err {
-                AgentError::Api {
-                    status, message, ..
-                } => {
-                    assert_eq!(status, 529);
-                    assert_eq!(message, "Overloaded");
-                }
-                other => panic!("expected Api error, got: {other:?}"),
+    #[tokio::test]
+    async fn parse_sse_overloaded_error() {
+        let input = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        let (tx, _rx) = unbounded_channel();
+        let err = parse_sse(sse_body(input), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap_err();
+        match err {
+            AgentError::Api {
+                status, message, ..
+            } => {
+                assert_eq!(status, 529);
+                assert_eq!(message, "Overloaded");
             }
-        })
+            other => panic!("expected Api error, got: {other:?}"),
+        }
     }
 
-    #[test]
-    fn parse_sse_unparseable_error() {
-        smol::block_on(async {
-            let input = b"event: error\ndata: not-json\n";
-            let (tx, _rx) = flume::unbounded();
-            let err = parse_sse(mock_response(input), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap_err();
-            match err {
-                AgentError::Api {
-                    status, message, ..
-                } => {
-                    assert_eq!(status, 400);
-                    assert_eq!(message, "not-json");
-                }
-                other => panic!("expected Api error, got: {other:?}"),
+    #[tokio::test]
+    async fn parse_sse_unparseable_error() {
+        let input = b"event: error\ndata: not-json\n\n";
+        let (tx, _rx) = unbounded_channel();
+        let err = parse_sse(sse_body(input), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap_err();
+        match err {
+            AgentError::Api {
+                status, message, ..
+            } => {
+                assert_eq!(status, 400);
+                assert_eq!(message, "not-json");
             }
-        })
+            other => panic!("expected Api error, got: {other:?}"),
+        }
     }
 
-    #[test]
-    fn parse_sse_malformed_tool_json_yields_empty_object() {
-        smol::block_on(async {
-            let sse_data = "\
+    #[tokio::test]
+    async fn parse_sse_malformed_tool_json_keeps_the_error_for_dispatch() {
+        let sse_data = "\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\
 \n\
@@ -1634,24 +1925,31 @@ event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n";
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
 
-            let (tx, _rx) = flume::unbounded();
-            let resp = parse_sse(mock_response(sse_data.as_bytes()), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap();
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(
+            sse_body(sse_data.as_bytes()),
+            &tx,
+            ThinkingDisplay::Summarized,
+        )
+        .await
+        .unwrap();
 
-            let tools: Vec<_> = resp.message.tool_uses().collect();
-            assert_eq!(tools.len(), 1);
-            assert_eq!(tools[0].1, "read");
-            assert_eq!(*tools[0].2, Value::Object(Default::default()));
-        })
+        let tools: Vec<_> = resp.message.tool_uses_with_input_errors().collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].1, "read");
+        assert_eq!(*tools[0].2, Value::Object(Default::default()));
+        assert!(
+            tools[0].3.is_some_and(|e| e.contains("line 1")),
+            "input error: {:?}",
+            tools[0].3
+        );
     }
 
-    #[test]
-    fn parse_sse_thinking_blocks() {
-        smol::block_on(async {
-            let sse_data = b"\
+    #[tokio::test]
+    async fn parse_sse_thinking_blocks() {
+        let sse_data = b"\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\
 \n\
@@ -1680,36 +1978,94 @@ event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n";
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n";
 
-            let (tx, rx) = flume::unbounded();
-            let resp = parse_sse(mock_response(sse_data), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
-            assert!(
-                matches!(&resp.message.content[0], ContentBlock::Thinking { thinking, signature }
-                    if thinking == "Let me think" && *signature == Some("sig123".to_string()))
-            );
-            assert!(
-                matches!(&resp.message.content[1], ContentBlock::Text { text } if text == "Hello")
-            );
+        assert!(
+            matches!(&resp.message.content[0], ContentBlock::Thinking { thinking, signature, .. }
+                if thinking == "Let me think" && *signature == Some("sig123".to_string()))
+        );
+        assert!(matches!(&resp.message.content[1], ContentBlock::Text { text } if text == "Hello"));
 
-            let thinking_deltas: Vec<_> = rx
-                .drain()
-                .filter_map(|e| match e {
-                    ProviderEvent::ThinkingDelta { text } => Some(text),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(thinking_deltas, vec!["Let me", " think"]);
-        })
+        let thinking_deltas: Vec<_> = iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|e| match e {
+                ProviderEvent::ThinkingDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking_deltas, vec!["Let me", " think"]);
     }
 
-    #[test]
-    fn parse_sse_redacted_thinking() {
-        smol::block_on(async {
-            let sse_data = b"\
+    const PROGRESS_UPDATE: &str = "Found the bug. Fixing it next.";
+
+    #[test_case(ThinkingDisplay::Updates, true ; "updates_tags_the_block")]
+    #[test_case(ThinkingDisplay::Summarized, false ; "summarized_keeps_it_thinking")]
+    #[tokio::test]
+    async fn parse_sse_progress_update(display: ThinkingDisplay, tagged: bool) {
+        let sse_data = format!(
+            "\
+event: content_block_start\n\
+data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}\n\
+\n\
+event: content_block_delta\n\
+data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"reasoning\"}}}}\n\
+\n\
+event: content_block_stop\n\
+data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\
+\n\
+event: content_block_start\n\
+data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}\n\
+\n\
+event: content_block_delta\n\
+data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{PROGRESS_UPDATE}\"}}}}\n\
+\n\
+event: content_block_delta\n\
+data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"update\"}}}}\n\
+\n\
+event: content_block_stop\n\
+data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\
+\n\
+event: message_delta\n\
+data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":3}}}}\n\n"
+        );
+
+        let (tx, mut rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse_data.as_bytes()), &tx, display)
+            .await
+            .unwrap();
+
+        let flags: Vec<_> = resp
+            .message
+            .content
+            .iter()
+            .map(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking {
+                        progress_update: true,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(flags, [false, tagged]);
+        let events: Vec<_> = iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| match event {
+                ProviderEvent::ProgressUpdate { text } => (true, text),
+                ProviderEvent::ThinkingDelta { text } => (false, text),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(events, [(tagged, PROGRESS_UPDATE.to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_redacted_thinking() {
+        let sse_data = b"\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\
 \n\
@@ -1729,20 +2085,17 @@ event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n";
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n";
 
-            let (tx, _rx) = flume::unbounded();
-            let resp = parse_sse(mock_response(sse_data), &tx, TEST_STREAM_TIMEOUT)
-                .await
-                .unwrap();
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
-            assert!(
-                matches!(&resp.message.content[0], ContentBlock::RedactedThinking { data } if data == "opaque_data")
-            );
-            assert!(
-                matches!(&resp.message.content[1], ContentBlock::Text { text } if text == "Hi")
-            );
-        })
+        assert!(
+            matches!(&resp.message.content[0], ContentBlock::RedactedThinking { data } if data == "opaque_data")
+        );
+        assert!(matches!(&resp.message.content[1], ContentBlock::Text { text } if text == "Hi"));
     }
 
     #[test]

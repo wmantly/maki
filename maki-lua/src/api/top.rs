@@ -3,16 +3,26 @@
 //! `notify` (a one-line notice whose default any plugin can swap via
 //! `maki.set_notify_handler`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
 
 use crate::api::util::command::{UiAction, ui_send};
+use crate::api::util::convert::TableExt;
+use crate::docs::FnDoc;
+use crate::plugin_permissions::Ceiling;
 use crate::runtime::{DeferQueue, DeferredCallback};
+
+/// How deep `maki.deepcopy` follows nested tables before it gives up, so it
+/// never overflows the stack. With `noref` set, this is also where a cycle
+/// stops. Matches Lua's own limit on nested C calls.
+const MAX_DEEPCOPY_DEPTH: usize = 200;
+const DEEPCOPY_TOO_DEEP_ERR: &str = "deepcopy: tables nested deeper than";
 
 /// The one `maki.notify` override for the whole process. `create_maki_global`
 /// runs per plugin load, so an override stored on the `maki` table itself would
@@ -20,7 +30,7 @@ use crate::runtime::{DeferQueue, DeferredCallback};
 /// so [`clear_notify_handler`] can hand the slot back when that plugin is
 /// unloaded, instead of leaving everyone calling into a dead env.
 #[derive(Default)]
-pub(crate) struct NotifyHandler(pub(crate) Mutex<Option<(Arc<str>, RegistryKey)>>);
+pub(crate) struct NotifyHandler(Option<(Arc<str>, RegistryKey)>);
 
 /// Run {callback} once after {ms} milliseconds. It fires even if the tool
 /// call that scheduled it has ended or was cancelled, which is what a
@@ -56,12 +66,14 @@ fn defer_fn(lua: &Lua, #[ctx] plugin: Arc<str>, callback: Function, ms: u64) -> 
         .app_data_ref::<DeferQueue>()
         .ok_or_else(|| mlua::Error::runtime("defer queue not initialized"))?;
     let func = lua.create_registry_value(callback)?;
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = queue.timer_token(&plugin);
+    let ceiling = Ceiling::current_for(lua, &plugin);
     if let Err(rejected) = queue.push(DeferredCallback {
         func,
         delay: Duration::from_millis(ms),
         plugin,
-        cancel: Arc::clone(&cancel),
+        cancel: cancel.clone(),
+        ceiling,
     }) {
         // Reclaim the registry slot, the runtime never got the callback.
         let _ = lua.remove_registry_value(rejected.func);
@@ -70,10 +82,10 @@ fn defer_fn(lua: &Lua, #[ctx] plugin: Arc<str>, callback: Function, ms: u64) -> 
     Ok(Timer { cancel })
 }
 
-/// Handle returned by `maki.defer_fn`. The runtime reads the flag once the
-/// timer goes off, so flipping it before then skips the callback entirely.
+/// Handle returned by `maki.defer_fn`. Stopping it ends the timer's wait, so
+/// the callback never runs.
 pub(crate) struct Timer {
-    cancel: Arc<AtomicBool>,
+    cancel: CancellationToken,
 }
 
 /// Cancel the pending callback. Safe to call more than once, and does
@@ -85,7 +97,7 @@ pub(crate) struct Timer {
 /// h:stop()
 #[lua_fn]
 fn stop(_lua: &Lua, this: &Timer) -> LuaResult<()> {
-    this.cancel.store(true, Ordering::Release);
+    this.cancel.cancel();
     Ok(())
 }
 
@@ -116,19 +128,18 @@ lua_class! {
 #[lua_fn]
 fn notify(
     lua: &Lua,
-    #[ctx] tx: Option<flume::Sender<UiAction>>,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
     #[ctx] plugin: Arc<str>,
     msg: String,
     level: Option<String>,
     opts: Option<Table>,
 ) -> LuaResult<()> {
     let title = match &opts {
-        Some(t) => t.get::<Option<String>>("title")?,
+        Some(t) => t.opt::<String>("title")?,
         None => None,
     };
     let handler_fn = lua.app_data_ref::<NotifyHandler>().and_then(|slot| {
-        let guard = locked(&slot);
-        let (_, key) = guard.as_ref()?;
+        let (_, key) = slot.0.as_ref()?;
         lua.registry_value::<Function>(key).ok()
     });
     if let Some(func) = handler_fn {
@@ -187,42 +198,115 @@ pub(crate) fn install_notify_handler(lua: &Lua, plugin: Arc<str>, handler: Value
             ));
         }
     };
-    let slot = lua
-        .app_data_ref::<NotifyHandler>()
+    let mut slot = lua
+        .app_data_mut::<NotifyHandler>()
         .ok_or_else(|| mlua::Error::runtime("notify handler slot not initialized"))?;
-    let old = std::mem::replace(&mut *locked(&slot), new_key);
+    let old = std::mem::replace(&mut slot.0, new_key);
     if let Some((_, key)) = old {
         let _ = lua.remove_registry_value(key);
     }
     Ok(())
 }
 
-fn locked(slot: &NotifyHandler) -> std::sync::MutexGuard<'_, Option<(Arc<str>, RegistryKey)>> {
-    slot.0.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Hand the slot back when {plugin} is unloaded. Its handler closes over an
 /// env that is going away, and nobody else knows to clean up after it.
 pub(crate) fn clear_notify_handler(lua: &Lua, plugin: &str) {
-    let Some(slot) = lua.app_data_ref::<NotifyHandler>() else {
+    let Some(mut slot) = lua.app_data_mut::<NotifyHandler>() else {
         return;
     };
-    if let Some((_, key)) = locked(&slot).take_if(|(owner, _)| &**owner == plugin) {
+    if let Some((_, key)) = slot.0.take_if(|(owner, _)| &**owner == plugin) {
         let _ = lua.remove_registry_value(key);
     }
 }
+
+/// Copy {orig} and every table inside it, keeping each table's metatable.
+/// That is what lets a copied empty array still encode as `[]` instead of
+/// `{}`. Use it instead of a hand-rolled copy for anything you pass back to
+/// maki. Table keys are copied too. Functions, userdata (including
+/// `maki.NIL`) and other non-table values are shared, not copied.
+///
+/// A table reachable twice is copied once, so shared references and cycles
+/// survive. Pass {noref} to copy such a table every time it is reached. That
+/// is faster for trees, but a cycle then fails with an error.
+///
+/// @param orig any Value to copy.
+/// @param noref boolean? Optional. When true, shared references are not tracked.
+/// @return (any) The copy.
+/// @example
+/// local input = maki.json.decode('{"files": []}')
+/// local copy = maki.deepcopy(input)
+/// copy.mode = "strict"
+/// print(maki.json.encode(copy)) -- {"files":[],"mode":"strict"}
+#[lua_fn]
+fn deepcopy(lua: &Lua, orig: Value, noref: Option<bool>) -> LuaResult<Value> {
+    let seen = (noref != Some(true)).then(HashMap::new);
+    DeepCopy { lua, seen }.copy(orig, 0)
+}
+
+struct DeepCopy<'lua> {
+    lua: &'lua Lua,
+    seen: Option<HashMap<usize, Table>>,
+}
+
+impl DeepCopy<'_> {
+    fn copy(&mut self, value: Value, depth: usize) -> LuaResult<Value> {
+        let Value::Table(source) = value else {
+            return Ok(value);
+        };
+        let identity = source.to_pointer() as usize;
+        if let Some(done) = self.seen.as_ref().and_then(|seen| seen.get(&identity)) {
+            return Ok(Value::Table(done.clone()));
+        }
+        if depth >= MAX_DEEPCOPY_DEPTH {
+            return Err(mlua::Error::runtime(format!(
+                "{DEEPCOPY_TOO_DEEP_ERR} {MAX_DEEPCOPY_DEPTH} (with noref set a cycle never ends)"
+            )));
+        }
+        let copy = self.lua.create_table()?;
+        if let Some(seen) = &mut self.seen {
+            seen.insert(identity, copy.clone());
+        }
+        for pair in source.pairs::<Value, Value>() {
+            let (key, val) = pair?;
+            copy.raw_set(self.copy(key, depth + 1)?, self.copy(val, depth + 1)?)?;
+        }
+        copy.set_metatable(source.metatable())?;
+        Ok(Value::Table(copy))
+    }
+}
+
+#[allow(non_upper_case_globals)]
+const NIL__doc: FnDoc = FnDoc {
+    name: "NIL",
+    args: "",
+    desc: "`maki.NIL` is a value that stands for JSON null, like `vim.NIL`. \
+`maki.json.decode` returns it for every null unless `luanil` says otherwise. \
+Every conversion to JSON turns it back into null. So a decode, change, \
+encode pass loses no key. It is truthy and not equal to nil, so test \
+`x == maki.NIL` for null. Tool handler arguments and event payloads use \
+nil instead. The one exception is `data.message` of `TurnComplete`, which \
+has the shape `maki.session.messages` returns.",
+    params: &[],
+    returns: "",
+    guard: None,
+    value: true,
+    example: "local t = maki.json.decode('{\"a\": null}')\nassert(t.a == maki.NIL)\nprint(maki.json.encode(t)) -- {\"a\":null}",
+};
 
 lua_table! {
     extend "maki" => pub(crate) fn add_top_methods(
         plugin: Arc<str>,
     ), DOCS [
-        defer_fn(plugin), manual notify, set_notify_handler(plugin),
+        defer_fn(plugin), manual notify, set_notify_handler(plugin), deepcopy, manual NIL,
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::mpsc::UnboundedSender;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
 
@@ -233,7 +317,7 @@ mod tests {
     /// way `create_maki_global` wires it: `notify` on the metatable's
     /// `__index` so `maki.notify = fn` hits `__newindex` and lands in the
     /// shared slot instead of shadowing it.
-    fn install(lua: &Lua, tx: Option<flume::Sender<UiAction>>, plugin: &str) {
+    fn install(lua: &Lua, tx: Option<UnboundedSender<UiAction>>, plugin: &str) {
         if lua.app_data_ref::<NotifyHandler>().is_none() {
             lua.set_app_data(NotifyHandler::default());
         }
@@ -257,7 +341,7 @@ mod tests {
         lua.globals().set(plugin, maki).unwrap();
     }
 
-    fn flashed(rx: &flume::Receiver<UiAction>) -> String {
+    fn flashed(rx: &mut UnboundedReceiver<UiAction>) -> String {
         match rx.try_recv().expect("a flash") {
             UiAction::Flash(msg) => msg,
             _ => panic!("expected Flash"),
@@ -268,23 +352,23 @@ mod tests {
     #[test_case("maki.set_notify_handler(function() end) maki.set_notify_handler(nil)" ; "handler removed again")]
     fn notify_falls_back_to_flash(prelude: &str) {
         let lua = Lua::new();
-        let (tx, rx) = flume::unbounded();
+        let (tx, mut rx) = unbounded_channel();
         install(&lua, Some(tx), "maki");
         lua.load(format!(r#"{prelude} maki.notify("hi")"#))
             .exec()
             .unwrap();
-        assert_eq!(flashed(&rx), "hi");
+        assert_eq!(flashed(&mut rx), "hi");
     }
 
     #[test]
     fn notify_title_labels_the_flash() {
         let lua = Lua::new();
-        let (tx, rx) = flume::unbounded();
+        let (tx, mut rx) = unbounded_channel();
         install(&lua, Some(tx), "maki");
         lua.load(r#"maki.notify("hi", nil, { title = "make" })"#)
             .exec()
             .unwrap();
-        assert_eq!(flashed(&rx), "make: hi");
+        assert_eq!(flashed(&mut rx), "make: hi");
     }
 
     /// Headless runs (`maki -p`, sdk) have no UI to flash to, and a plugin
@@ -303,7 +387,7 @@ mod tests {
     #[test_case(BY_ASSIGNMENT ; "assignment")]
     fn override_reroutes_every_plugins_notify(install_handler: &str) {
         let lua = Lua::new();
-        let (tx, _rx) = flume::unbounded();
+        let (tx, _rx) = unbounded_channel();
         install(&lua, Some(tx.clone()), "maki");
         install(&lua, Some(tx), "maki_b");
 
@@ -326,7 +410,7 @@ mod tests {
     #[test]
     fn unloading_the_installer_restores_the_default() {
         let lua = Lua::new();
-        let (tx, rx) = flume::unbounded();
+        let (tx, mut rx) = unbounded_channel();
         install(&lua, Some(tx.clone()), "maki");
         install(&lua, Some(tx), "maki_b");
         lua.load(r#"seen = "" maki_b.set_notify_handler(function(msg) seen = msg end)"#)
@@ -340,13 +424,13 @@ mod tests {
 
         clear_notify_handler(&lua, "maki_b");
         lua.load(r#"maki.notify("back to flash")"#).exec().unwrap();
-        assert_eq!(flashed(&rx), "back to flash");
+        assert_eq!(flashed(&mut rx), "back to flash");
     }
 
     #[test]
     fn notify_assignment_rejects_non_function() {
         let lua = Lua::new();
-        let (tx, _rx) = flume::unbounded();
+        let (tx, _rx) = unbounded_channel();
         install(&lua, Some(tx), "maki");
         let err = lua
             .load(r#"maki.notify = 42"#)
@@ -360,9 +444,9 @@ mod tests {
     }
 
     /// The sleep-and-dispatch half lives in the runtime, so this only pins
-    /// the contract between the handle and the flag the runtime reads.
+    /// the contract between the handle and the token the runtime waits on.
     #[test]
-    fn defer_handle_stop_marks_cancel_flag() {
+    fn defer_handle_stop_cancels_its_token() {
         let lua = Lua::new();
         lua.set_app_data(DeferQueue::new());
         install(&lua, None, "maki");
@@ -372,10 +456,90 @@ mod tests {
         let cancel = {
             let queue = lua.app_data_ref::<DeferQueue>().unwrap();
             let cb = queue.rx.try_recv().expect("callback queued");
-            Arc::clone(&cb.cancel)
+            cb.cancel.clone()
         };
-        assert!(!cancel.load(Ordering::Acquire));
+        assert!(!cancel.is_cancelled());
         lua.load(r#"H:stop()"#).exec().unwrap();
-        assert!(cancel.load(Ordering::Acquire));
+        assert!(cancel.is_cancelled());
+    }
+
+    mod deep_copy {
+        use serde_json::json;
+        use test_case::test_case;
+
+        use super::*;
+        use crate::api::util::convert::{json_to_lua_exact, lua_to_json};
+
+        const SOURCE: &str = "source";
+
+        fn lua_with_maki() -> Lua {
+            let lua = Lua::new();
+            install(&lua, None, "maki");
+            lua
+        }
+
+        #[test]
+        fn empty_arrays_and_sentinel_nulls_survive_the_copy() {
+            let lua = lua_with_maki();
+            let doc = json!({"files": [], "nested": [[], {}], "limit": null, "tags": [null, "x"]});
+            lua.globals()
+                .set(SOURCE, json_to_lua_exact(&lua, &doc).unwrap())
+                .unwrap();
+            let copy: Value = lua
+                .load(format!("return maki.deepcopy({SOURCE})"))
+                .eval()
+                .unwrap();
+            assert_eq!(lua_to_json(&lua, &copy).unwrap(), doc);
+        }
+
+        #[test_case(
+            "local orig = { inner = { 1, 2 } }
+            local copy = maki.deepcopy(orig)
+            copy.inner[1] = 99
+            return copy.inner ~= orig.inner and orig.inner[1] == 1"
+            ; "copy_is_independent_of_the_original"
+        )]
+        #[test_case(
+            "local mt = {}
+            local key = setmetatable({ id = 1 }, mt)
+            local new_key = next(maki.deepcopy({ [key] = true }))
+            return new_key ~= key and new_key.id == 1 and getmetatable(new_key) == mt"
+            ; "metatables_and_table_keys_are_copied"
+        )]
+        #[test_case(
+            "local shared = {}
+            local orig = { a = shared, b = shared }
+            orig.self = orig
+            local copy = maki.deepcopy(orig)
+            return copy ~= orig and copy.self == copy and copy.a == copy.b and copy.a ~= shared"
+            ; "cycles_and_shared_references_are_kept_by_default"
+        )]
+        #[test_case(
+            "local shared = {}
+            local copy = maki.deepcopy({ a = shared, b = shared }, true)
+            return copy.a ~= copy.b"
+            ; "noref_copies_a_shared_table_each_time_it_is_reached"
+        )]
+        #[test_case(
+            "local f = function() end
+            return maki.deepcopy(f) == f and maki.deepcopy('s') == 's' and maki.deepcopy(nil) == nil"
+            ; "non_tables_are_returned_as_they_are"
+        )]
+        fn deepcopy_contract(chunk: &str) {
+            let holds: bool = lua_with_maki().load(chunk).eval().unwrap();
+            assert!(holds);
+        }
+
+        #[test]
+        fn noref_cycle_is_an_error_not_a_stack_overflow() {
+            let err = lua_with_maki()
+                .load("local t = {} t.self = t maki.deepcopy(t, true)")
+                .exec()
+                .expect_err("a cycle without reference tracking must fail");
+            assert!(
+                err.to_string().contains(DEEPCOPY_TOO_DEEP_ERR),
+                "got: {err}"
+            );
+        }
     }
 }

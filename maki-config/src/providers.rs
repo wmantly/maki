@@ -4,9 +4,10 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use tracing::debug;
@@ -19,7 +20,8 @@ const PROVIDERS_FILE: &str = "providers.toml";
 const BAD_CONFIG_EXIT_CODE: i32 = 2;
 /// The only built-in that reads `enable_free_models`.
 const OPENCODE_SLUG: &str = "opencode";
-const LOCAL_OVERLAY_SLUGS: [&str; 2] = ["ollama", "llama-cpp"];
+const LOCAL_ENDPOINT_SLUGS: [&str; 2] = ["ollama", "llama-cpp"];
+pub const BASE_URL_ENV_SUFFIX: &str = "_BASE_URL";
 
 /// Where the last parse came from and what the file looked like then. The
 /// config path follows the project directory, so one process can read more
@@ -29,8 +31,9 @@ type FileStamp = (PathBuf, Option<SystemTime>, u64);
 /// The parse of `providers.toml`, kept until the file changes.
 /// [`ProvidersConfig::load`] runs on nearly every model resolution, and once
 /// per row while the model picker builds its list, so without this each of
-/// those costs a read plus a full TOML parse.
-static PARSED: Mutex<Option<(FileStamp, ProvidersConfig)>> = Mutex::new(None);
+/// those costs a read plus a full TOML parse. A broken file is kept too, so a
+/// caller that polls it parses and reports it once per edit.
+static PARSED: Mutex<Option<(FileStamp, Result<ProvidersConfig, String>)>> = Mutex::new(None);
 
 /// Valid `top_p` is in the open interval exclusive of 0, up to 1 inclusive.
 const TOP_P_MIN: f64 = 0.0;
@@ -122,6 +125,7 @@ impl FromStr for ModelTier {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelDef {
     pub id: String,
     #[serde(default)]
@@ -152,6 +156,10 @@ pub struct ModelDef {
     pub pricing_fast_input: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_fast_output: Option<f64>,
+    /// `<slug>/<model>` whose family, vision and tool examples fill the ones
+    /// this row leaves out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like: Option<String>,
 }
 
 impl ModelDef {
@@ -247,9 +255,11 @@ inventory::collect!(BuiltInProvider);
 
 /// Login rows of Lua plugin providers. They show up at runtime, too late for
 /// `inventory`, so they live here and every lookup checks both.
-static REGISTERED: RwLock<Vec<&'static BuiltInProvider>> = RwLock::new(Vec::new());
+static REGISTERED: LazyLock<ArcSwap<Vec<&'static BuiltInProvider>>> =
+    LazyLock::new(ArcSwap::default);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OverrideFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
@@ -266,12 +276,17 @@ pub struct OverrideFields {
     /// url already carries its own path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_prefix: Option<String>,
+    /// `<slug>/<model>` whose family, vision and tool examples this model
+    /// borrows, in place of the row the upstream id would name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like: Option<String>,
 }
 
 /// Overrides for a single gateway provider (Aperture), keyed by its id (e.g.
 /// `zai`, `ollama`, `ikora-openai`). Provider-level fields apply to every model
 /// from that provider; `models` refine individual models.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderOverride {
     #[serde(flatten)]
     pub default: OverrideFields,
@@ -279,12 +294,24 @@ pub struct ProviderOverride {
     pub models: HashMap<String, OverrideFields>,
 }
 
+/// Every struct in a provider entry refuses unknown keys. Otherwise a key maki
+/// never reads, like `drop_params` or a typo'd `api_key_evn`, parses fine and
+/// quietly does nothing.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderDef {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
+    /// Legacy v0.6.4 `plugin =` selection, parsed so the slug stays owned and
+    /// the user is told to migrate. Not used for selection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_plugin"
+    )]
+    pub plugin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -319,8 +346,10 @@ pub struct ProviderDef {
     /// CF-Access-Client-Secret = "${CF_ACCESS_CLIENT_SECRET}"
     /// ```
     ///
-    /// A same-name header (case-insensitive) replaces the built-in auth
-    /// header instead of appending, and keeps winning across key rotations.
+    /// A same-name header (case-insensitive) replaces whatever maki, the
+    /// plugin or the built-in auth would send under that name, and keeps
+    /// winning across key rotations. `anthropic-beta` values are added to the
+    /// betas maki sends rather than replacing them.
     /// An unset or empty variable fails the whole provider so callers see the
     /// missing name instead of a silent 401.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -369,10 +398,7 @@ impl ProvidersConfig {
     /// Same read, but a typo only costs the answer. For callers past startup,
     /// where taking the process down mid-session is never the right trade.
     pub fn load_or_default() -> Self {
-        Self::read().unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "ignoring providers.toml");
-            Self::default()
-        })
+        Self::read().unwrap_or_default()
     }
 
     fn read() -> Result<Self, String> {
@@ -387,10 +413,10 @@ impl ProvidersConfig {
         };
         let stamp = (path, meta.modified().ok(), meta.len());
         let mut parsed = PARSED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached, config)) = parsed.as_ref()
+        if let Some((cached, result)) = parsed.as_ref()
             && *cached == stamp
         {
-            return Ok(config.clone());
+            return result.clone();
         }
         let content = match fs::read_to_string(&stamp.0) {
             Ok(c) => c,
@@ -399,11 +425,12 @@ impl ProvidersConfig {
                 return Ok(Self::default());
             }
         };
-        let config = toml::from_str::<ProvidersConfig>(&content)
-            .map_err(|e| format!("invalid {}: {e}", stamp.0.display()))?;
-        debug!(path = %stamp.0.display(), "loaded providers config");
-        *parsed = Some((stamp, config.clone()));
-        Ok(config)
+        let result = toml::from_str::<ProvidersConfig>(&content)
+            .map_err(|e| format!("invalid {}: {e}", stamp.0.display()))
+            .inspect(|_| debug!(path = %stamp.0.display(), "loaded providers config"))
+            .inspect_err(|e| tracing::warn!(error = %e, "cannot use providers.toml"));
+        *parsed = Some((stamp, result.clone()));
+        result
     }
 
     pub fn save(&self) -> Result<(), std::io::Error> {
@@ -434,32 +461,27 @@ impl ProvidersConfig {
     }
 }
 
-/// The `providers.toml` we already read, or where a fresh one goes. Both share
-/// this path so `save` cannot leave a second copy behind in the other dir.
+/// The `providers.toml` we already read, or where a fresh one goes; one file
+/// under the config dir is both.
 fn providers_file_path() -> PathBuf {
-    paths::find_config_path(PROVIDERS_FILE).unwrap_or_else(|| {
-        paths::config_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(PROVIDERS_FILE)
-    })
+    paths::config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(PROVIDERS_FILE)
 }
 
 pub fn set_registered_providers(rows: Vec<&'static BuiltInProvider>) {
-    *REGISTERED.write().unwrap_or_else(|e| e.into_inner()) = rows;
+    REGISTERED.store(Arc::new(rows));
 }
 
 pub fn builtin_provider(slug: &str) -> Option<&'static BuiltInProvider> {
     inventory::iter::<BuiltInProvider>()
         .into_iter()
         .find(|p| p.slug == slug)
-        .or_else(|| {
-            let registered = REGISTERED.read().unwrap_or_else(|e| e.into_inner());
-            registered.iter().copied().find(|p| p.slug == slug)
-        })
+        .or_else(|| REGISTERED.load().iter().copied().find(|p| p.slug == slug))
 }
 
 pub fn all_builtins() -> Vec<&'static BuiltInProvider> {
-    let registered = REGISTERED.read().unwrap_or_else(|e| e.into_inner());
+    let registered = REGISTERED.load();
     inventory::iter::<BuiltInProvider>()
         .chain(registered.iter().copied())
         .collect()
@@ -480,7 +502,10 @@ pub fn resolve_api_key_env(slug: &str, def: Option<&ProviderDef>) -> String {
 /// The `<SLUG>_BASE_URL` env var name (e.g. `anthropic` -> `ANTHROPIC_BASE_URL`,
 /// `llama-cpp` -> `LLAMA_CPP_BASE_URL`).
 pub fn base_url_env_var(slug: &str) -> String {
-    format!("{}_BASE_URL", slug.to_uppercase().replace('-', "_"))
+    format!(
+        "{}{BASE_URL_ENV_SUFFIX}",
+        slug.to_uppercase().replace('-', "_")
+    )
 }
 
 /// The `<SLUG>_BASE_URL` override, or `None` when unset or empty.
@@ -513,18 +538,13 @@ pub fn resolve_base_url(slug: &str, def: Option<&ProviderDef>) -> Option<String>
         .or_else(|| builtin_provider(slug).map(|b| b.default_base_url.to_string()))
 }
 
-/// Whether a built-in slug reads the thinking keys (`supports_thinking`,
-/// `requires_thinking`, `thinking_fields`) of its `providers.toml` models.
-/// Only the local endpoints do, and only those keys: everything else about
-/// them stays compiled in, so an `OLLAMA_HOST` setup can describe how its
-/// models think without a second slug and without touching auth wiring.
-///
-/// The list is the slugs whose request path merges those keys into the body,
-/// not every slug that serves models we cannot know (`google`, `copilot` and
-/// `mistral` also accept arbitrary models, but their paths would drop the
-/// keys on the floor). It grows when a path learns to read them.
-pub fn overlays_local_thinking(slug: &str) -> bool {
-    LOCAL_OVERLAY_SLUGS.contains(&slug)
+/// Whether a built-in slug runs on `LocalEndpoint`. Unlike the other built-ins
+/// it reads `protocol` and the model thinking keys (`supports_thinking`,
+/// `requires_thinking`, `thinking_fields`) from its `providers.toml` entry, so
+/// an `OLLAMA_HOST` setup can describe its models without a second slug. Auth
+/// and the rest of the model catalog stay compiled in.
+pub fn is_local_endpoint(slug: &str) -> bool {
+    LOCAL_ENDPOINT_SLUGS.contains(&slug)
 }
 
 /// The rest of a local `[[slug.models]]` entry, which still loses to the
@@ -550,6 +570,9 @@ fn ignored_local_model_fields(models: &[ModelDef]) -> Vec<&'static str> {
     if any(|m| m.supports_vision.is_some()) {
         ignored.push("models.supports_vision");
     }
+    if any(|m| m.like.is_some()) {
+        ignored.push("models.like");
+    }
     if any(|m| m.has_pricing() || m.has_fast_pricing()) {
         ignored.push("models.pricing_*");
     }
@@ -561,11 +584,19 @@ fn ignored_local_model_fields(models: &[ModelDef]) -> Vec<&'static str> {
 /// Callers decide what counts as built-in (the inventory misses the `opencode`
 /// slugs) and when to report it.
 ///
-/// [`overlays_local_thinking`] slugs are the exception: their `models` table is
-/// half read, so only the keys nobody reads are named.
+/// [`is_local_endpoint`] slugs read part of their `models` table, so only the
+/// keys nobody reads are named. They also read `protocol`, but `LocalEndpoint`
+/// only branches on `openai-responses` and sends every other value over chat
+/// completions, so only `openai` and `openai-responses` are honored.
 pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str> {
+    let local = is_local_endpoint(slug);
+    let honored_protocol = local
+        && matches!(
+            def.protocol,
+            Some(Protocol::Openai | Protocol::OpenaiResponses)
+        );
     let mut ignored = Vec::new();
-    if def.protocol.is_some() {
+    if def.protocol.is_some() && !honored_protocol {
         ignored.push("protocol");
     }
     if def.api_key_env.is_some() {
@@ -575,7 +606,7 @@ pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str
         ignored.push("discover_models");
     }
     if !def.models.is_empty() {
-        if overlays_local_thinking(slug) {
+        if local {
             ignored.extend(ignored_local_model_fields(&def.models));
         } else {
             ignored.push("models");
@@ -653,6 +684,21 @@ pub fn top_p_for(slug: &str) -> Option<f64> {
         .and_then(|def| def.top_p)
 }
 
+fn de_plugin<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(de)?;
+    if let Some(name) = &value
+        && (name.is_empty() || name.trim() != name)
+    {
+        return Err(serde::de::Error::custom(
+            "plugin must name an owner without surrounding whitespace",
+        ));
+    }
+    Ok(value)
+}
+
 fn de_top_p<'de, D>(de: D) -> Result<Option<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -727,6 +773,22 @@ mod tests {
         assert_eq!(def.enable_free_models, None);
     }
 
+    #[test]
+    fn legacy_plugin_selection_parses() {
+        let config: ProvidersConfig =
+            toml::from_str("[my-slug]\nplugin = \"my-package\"\n").unwrap();
+        assert_eq!(
+            config.get("my-slug").unwrap().plugin.as_deref(),
+            Some("my-package")
+        );
+    }
+
+    #[test]
+    fn legacy_plugin_selection_rejects_empty_or_padded_name() {
+        assert!(toml::from_str::<ProvidersConfig>("[slug]\nplugin = \"\"\n").is_err());
+        assert!(toml::from_str::<ProvidersConfig>("[slug]\nplugin = \" padded\"\n").is_err());
+    }
+
     const UNKNOWN_TIER_TOML: &str = r#"id = "x"
 tier = "mediums"
 "#;
@@ -736,6 +798,31 @@ tier = "mediums"
         let err = toml::from_str::<ModelDef>(UNKNOWN_TIER_TOML).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("medium"), "expected enum hint, got: {msg}");
+    }
+
+    #[test_case("[litellm]\nprotocol = \"openai\"\ndrop_params = true\n", "drop_params" ; "provider_key")]
+    #[test_case("[litellm]\nprotocol = \"openai\"\n[[litellm.models]]\nid = \"m\"\ncontext_windw = 1\n", "context_windw" ; "model_key")]
+    #[test_case("[aperture.overrides.zai]\nbsae = \"zai\"\n", "bsae" ; "override_provider_key")]
+    #[test_case("[aperture.overrides.zai.models.glm]\npath_prefx = \"\"\n", "path_prefx" ; "override_model_key")]
+    fn an_unknown_key_fails_the_parse_and_names_itself(toml_src: &str, key: &str) {
+        let error = toml::from_str::<ProvidersConfig>(toml_src)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(key), "{error}");
+    }
+
+    /// serde does not promise `deny_unknown_fields` works with `flatten`, and
+    /// `ProviderOverride` uses both. This checks real keys still get through.
+    #[test]
+    fn override_keys_parse_at_provider_and_model_level() {
+        let config: ProvidersConfig = toml::from_str(
+            "[aperture.overrides.zai]\nbase = \"zai\"\n\
+             [aperture.overrides.zai.models.glm]\npath_prefix = \"\"\n",
+        )
+        .unwrap();
+        let zai = &config.get("aperture").unwrap().overrides["zai"];
+        assert_eq!(zai.default.base.as_deref(), Some("zai"));
+        assert_eq!(zai.models["glm"].path_prefix.as_deref(), Some(""));
     }
 
     #[test]
@@ -933,6 +1020,21 @@ tier = "{input}"
         assert_eq!(ignored_builtin_fields(slug, &def), expected);
     }
 
+    #[test_case("ollama", Protocol::OpenaiResponses, Vec::new() ; "local_honors_responses")]
+    #[test_case("llama-cpp", Protocol::Openai, Vec::new() ; "local_honors_completions")]
+    #[test_case("ollama", Protocol::Anthropic, vec!["protocol"] ; "local_warns_on_other_wires")]
+    fn ignored_builtin_fields_on_local_protocol(
+        slug: &str,
+        protocol: Protocol,
+        expected: Vec<&str>,
+    ) {
+        let def = ProviderDef {
+            protocol: Some(protocol),
+            ..ProviderDef::default()
+        };
+        assert_eq!(ignored_builtin_fields(slug, &def), expected);
+    }
+
     /// The literal below stops compiling when [`ModelDef`] grows a field, which
     /// is the one reminder to decide what a local slug does with it: read it in
     /// the overlay, or name it here as dropped. Otherwise the warning slowly
@@ -955,6 +1057,7 @@ tier = "{input}"
             pricing_cache_read: Some(1.0),
             pricing_fast_input: Some(1.0),
             pricing_fast_output: Some(1.0),
+            like: Some("deepseek/deepseek-chat".to_string()),
         };
         assert_eq!(
             ignored_local_model_fields(&[every_field_set]),
@@ -964,6 +1067,7 @@ tier = "{input}"
                 "models.max_output_tokens",
                 "models.supports_tool_examples",
                 "models.supports_vision",
+                "models.like",
                 "models.pricing_*",
             ]
         );

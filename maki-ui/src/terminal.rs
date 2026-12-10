@@ -1,23 +1,37 @@
 use shell_words::split;
+use std::env;
 use std::io::{Write, stdout};
+use std::panic;
 use std::path::Path;
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::Stdio;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use color_eyre::Result;
 use crossterm::Command;
 use crossterm::ExecutableCommand;
 use crossterm::clipboard::CopyToClipboard;
+use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 #[cfg(not(windows))]
 use crossterm::event::{DisableFocusChange, EnableFocusChange};
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use maki_config::NotificationMethod;
+use maki_lua::{CursorShape, CursorStyle};
+use ratatui_image::picker::ProtocolType;
+use tokio::process::Command as ProcessCommand;
+use tokio::time::timeout;
 
 const FALLBACK_NOTIFICATION_MESSAGE: &str = "Maki needs attention";
+const NOTIFICATION_TITLE: &str = "Maki";
 const BELL_SEQUENCE: &str = "\u{7}";
 /// XTPUSHTITLE saves whatever title the shell left on the window, so the
 /// matching XTPOPTITLE on exit or suspend hands it back and no plugin
@@ -27,6 +41,19 @@ const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
 /// Raw mode is already on when the tmux query runs, so a wedged tmux server
 /// must not be able to hang startup with Ctrl-C disabled.
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+const PROGRAM_STATUS_APP: &str = "maki";
+const PROGRAM_STATUS_TITLE_MAX_BYTES: usize = 192;
+const PROGRAM_STATUS_MSG_MAX_BYTES: usize = 2048;
+const PROGRAM_STATUS_CLEAR: &str = "state=clear";
+const PROGRAM_STATUS_ID_MAX_LEN: usize = 32;
+const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
+const TMUX_PANE_VAR: &str = "TMUX_PANE";
+const SCREEN_WINDOW_VAR: &str = "WINDOW";
+const HERDR_TERM_PROGRAM: &str = "herdr";
+
+static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
+    TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
+});
 
 pub(crate) struct TerminalGuard;
 
@@ -35,7 +62,26 @@ enum TerminalMux {
     Zellij,
     Tmux,
     Screen,
+    Herdr,
     None,
+}
+
+/// Herdr forwards OSC 52 to the client you sit at, even over SSH, and that
+/// client skips a write the native clipboard already made. So both go out
+/// there: the native write covers a client without wl-copy, xclip or xsel on
+/// a terminal that ignores OSC 52.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardRoute {
+    NativeElseOsc52,
+    NativeAndOsc52,
+}
+
+/// What the terminal Maki writes to can do, read once from the environment.
+/// A multiplexer is that terminal, so its entry wins over the one it runs in.
+pub(crate) struct TerminalCaps {
+    mux: TerminalMux,
+    pub(crate) image_protocol: Option<ProtocolType>,
+    pub(crate) clipboard: ClipboardRoute,
 }
 
 #[derive(Default)]
@@ -56,6 +102,7 @@ struct TmuxClient {
 pub(crate) enum ResolvedNotifier {
     Osc9,
     Bell,
+    Notify,
 }
 
 pub(crate) struct TerminalNotifier {
@@ -64,11 +111,11 @@ pub(crate) struct TerminalNotifier {
 }
 
 impl TerminalNotifier {
-    pub(crate) fn new(configured: NotificationMethod) -> Option<Self> {
-        let notifier = resolve_notifier(configured, detect_osc9_support)?;
+    pub(crate) async fn new(configured: NotificationMethod) -> Option<Self> {
+        let notifier = resolve_notifier(configured, detect_osc9_support).await?;
         Some(Self {
             notifier,
-            mux: TerminalMux::detect(),
+            mux: caps().mux,
         })
     }
 
@@ -76,27 +123,31 @@ impl TerminalNotifier {
         self.notifier
     }
 
-    pub(crate) fn notify(&self, message: &str) -> std::io::Result<()> {
+    pub(crate) fn notify(&self, message: &str, reason: &str) -> std::io::Result<()> {
+        if matches!(self.notifier, ResolvedNotifier::Notify) {
+            desktop_notification(message, reason);
+            return Ok(());
+        }
         write_sequence(&notification_sequence(self.notifier, self.mux, message))
     }
 }
 
-fn detect_osc9_support() -> bool {
-    let term_program = std::env::var("TERM_PROGRAM").ok();
-    let term = std::env::var("TERM").ok();
+async fn detect_osc9_support() -> bool {
+    let term_program = env::var("TERM_PROGRAM").ok();
+    let term = env::var("TERM").ok();
     let env = TerminalEnvironment {
         term_program: term_program.as_deref(),
-        wezterm: std::env::var_os("WEZTERM_VERSION").is_some(),
-        iterm: std::env::var_os("ITERM_SESSION_ID").is_some()
-            || std::env::var_os("ITERM_PROFILE").is_some()
-            || std::env::var_os("ITERM_PROFILE_NAME").is_some(),
-        kitty: std::env::var_os("KITTY_WINDOW_ID").is_some(),
+        wezterm: env::var_os("WEZTERM_VERSION").is_some(),
+        iterm: env::var_os("ITERM_SESSION_ID").is_some()
+            || env::var_os("ITERM_PROFILE").is_some()
+            || env::var_os("ITERM_PROFILE_NAME").is_some(),
+        kitty: env::var_os("KITTY_WINDOW_ID").is_some(),
         term: term.as_deref(),
     };
-    let tmux = env
-        .term_program
-        .filter(|value| normalize_terminal_id(value) == "tmux")
-        .and_then(|_| query_tmux_client());
+    let tmux = match env.term_program {
+        Some(value) if normalize_terminal_id(value) == "tmux" => query_tmux_client().await,
+        _ => None,
+    };
     auto_supports_osc9(&env, tmux.as_ref())
 }
 
@@ -125,19 +176,20 @@ fn supports_osc9(value: &str) -> bool {
     )
 }
 
-fn resolve_notifier(
+async fn resolve_notifier(
     configured: NotificationMethod,
-    auto_supports_osc9: impl FnOnce() -> bool,
+    auto_supports_osc9: impl AsyncFnOnce() -> bool,
 ) -> Option<ResolvedNotifier> {
     match configured {
         NotificationMethod::Off => None,
         NotificationMethod::Osc9 => Some(ResolvedNotifier::Osc9),
         NotificationMethod::Bell => Some(ResolvedNotifier::Bell),
-        NotificationMethod::Auto => Some(if auto_supports_osc9() {
+        NotificationMethod::Auto => Some(if auto_supports_osc9().await {
             ResolvedNotifier::Osc9
         } else {
             ResolvedNotifier::Bell
         }),
+        NotificationMethod::Notify => Some(ResolvedNotifier::Notify),
     }
 }
 
@@ -158,8 +210,8 @@ fn auto_supports_osc9(env: &TerminalEnvironment<'_>, tmux: Option<&TmuxClient>) 
     env.wezterm || env.iterm || env.kitty || env.term.is_some_and(supports_osc9)
 }
 
-fn query_tmux_client() -> Option<TmuxClient> {
-    let mut child = ProcessCommand::new("tmux")
+async fn query_tmux_client() -> Option<TmuxClient> {
+    let child = ProcessCommand::new("tmux")
         .args([
             "display-message",
             "-p",
@@ -168,17 +220,16 @@ fn query_tmux_client() -> Option<TmuxClient> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .ok()?;
-    match wait_timeout::ChildExt::wait_timeout(&mut child, TMUX_QUERY_TIMEOUT) {
-        Ok(Some(status)) if status.success() => {}
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
+    let output = timeout(TMUX_QUERY_TIMEOUT, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    let output = child.wait_with_output().ok()?;
     let output = String::from_utf8(output.stdout).ok()?;
     let (term_type, term_name) = output.trim_end().split_once('\t')?;
     Some(TmuxClient {
@@ -211,11 +262,152 @@ fn window_title_sequence(mux: TerminalMux, title: &str) -> String {
 }
 
 pub(crate) fn set_window_title(title: &str) -> std::io::Result<()> {
-    write_sequence(&window_title_sequence(TerminalMux::detect(), title))
+    write_sequence(&window_title_sequence(caps().mux, title))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgramState {
+    Idle,
+    Working,
+    Blocked(BlockedKind),
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+impl ProgramState {
+    fn fields(self) -> &'static str {
+        match self {
+            Self::Idle => "state=idle",
+            Self::Working => "state=working",
+            Self::Blocked(BlockedKind::Permission) => "state=blocked:kind=permission",
+            Self::Blocked(BlockedKind::Question) => "state=blocked:kind=question",
+            Self::Blocked(BlockedKind::Auth) => "state=blocked:kind=auth",
+            Self::Done => "state=done",
+            Self::Error => "state=error",
+        }
+    }
+}
+
+struct ProgramStatusReport {
+    state: ProgramState,
+    title: String,
+    msg: Option<String>,
+}
+
+pub(crate) struct ProgramStatusReporter {
+    mux: TerminalMux,
+    id: Option<String>,
+    last: Option<ProgramStatusReport>,
+}
+
+impl ProgramStatusReporter {
+    pub(crate) fn new() -> Self {
+        let mux = caps().mux;
+        Self {
+            mux,
+            id: program_status_id(mux, |key| env::var(key).ok()),
+            last: None,
+        }
+    }
+
+    pub(crate) fn report(
+        &mut self,
+        state: ProgramState,
+        title: &str,
+        msg: Option<&str>,
+    ) -> std::io::Result<()> {
+        if self.last.as_ref().is_some_and(|last| {
+            last.state == state && last.title == title && last.msg.as_deref() == msg
+        }) {
+            return Ok(());
+        }
+        let body = program_status_body(self.id.as_deref(), state, title, msg);
+        write_sequence(&self.mux.wrap_for_mux(program_status_osc(&body)))?;
+        self.last = Some(ProgramStatusReport {
+            state,
+            title: title.to_owned(),
+            msg: msg.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) -> std::io::Result<()> {
+        self.last = None;
+        let body = program_status_clear_body(self.id.as_deref());
+        write_sequence(&self.mux.wrap_for_mux(program_status_osc(&body)))
+    }
+}
+
+fn program_status_id(mux: TerminalMux, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let raw = match mux {
+        TerminalMux::Tmux => var(TMUX_PANE_VAR)?,
+        TerminalMux::Screen => var(SCREEN_WINDOW_VAR)?,
+        TerminalMux::Zellij | TerminalMux::Herdr | TerminalMux::None => return None,
+    };
+    let id = raw.trim_start_matches('%');
+    let valid = !id.is_empty()
+        && id.len() <= PROGRAM_STATUS_ID_MAX_LEN
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || PROGRAM_STATUS_ID_PUNCTUATION.contains(c));
+    valid.then(|| id.to_owned())
+}
+
+fn program_status_osc(body: &str) -> String {
+    format!("\u{1b}]7501;{body}\u{7}")
+}
+
+fn program_status_clear_body(id: Option<&str>) -> String {
+    let mut body = PROGRAM_STATUS_CLEAR.to_owned();
+    push_program_status_id(&mut body, id);
+    body
+}
+
+fn program_status_body(
+    id: Option<&str>,
+    state: ProgramState,
+    title: &str,
+    msg: Option<&str>,
+) -> String {
+    let mut body = state.fields().to_owned();
+    push_program_status_id(&mut body, id);
+    body.push_str(":app=");
+    body.push_str(PROGRAM_STATUS_APP);
+    push_program_status_text(&mut body, "title", title, PROGRAM_STATUS_TITLE_MAX_BYTES);
+    if let Some(msg) = msg {
+        push_program_status_text(&mut body, "msg", msg, PROGRAM_STATUS_MSG_MAX_BYTES);
+    }
+    body
+}
+
+fn push_program_status_id(body: &mut String, id: Option<&str>) {
+    if let Some(id) = id {
+        body.push_str(":id=");
+        body.push_str(id);
+    }
+}
+
+fn push_program_status_text(body: &mut String, key: &str, text: &str, max_bytes: usize) {
+    let text = visible_text(text);
+    let text = &text[..text.floor_char_boundary(max_bytes)];
+    if text.is_empty() {
+        return;
+    }
+    body.push(':');
+    body.push_str(key);
+    body.push('=');
+    STANDARD.encode_string(text, body);
 }
 
 fn write_mux_sequence(sequence: &str) {
-    let _ = write_sequence(&TerminalMux::detect().wrap_for_mux(sequence.into()));
+    let _ = write_sequence(&caps().mux.wrap_for_mux(sequence.into()));
 }
 
 fn write_sequence(sequence: &str) -> std::io::Result<()> {
@@ -232,17 +424,83 @@ fn notification_sequence(notifier: ResolvedNotifier, mux: TerminalMux, message: 
             mux.wrap_for_mux(format!("\u{1b}]9;{message}\u{7}"))
         }
         ResolvedNotifier::Bell => BELL_SEQUENCE.to_string(),
+        ResolvedNotifier::Notify => {
+            unreachable!("desktop notifications are sent in TerminalNotifier::notify")
+        }
+    }
+}
+
+fn desktop_notification(message: &str, reason: &str) {
+    let message = sanitize_notification_message(message);
+    let reason = reason.to_string();
+
+    std::thread::spawn(move || {
+        if let Err(error) = notify_rust::Notification::new()
+            .appname(NOTIFICATION_TITLE)
+            .summary(&reason)
+            .body(&message)
+            .show()
+        {
+            tracing::warn!(%error, "desktop notification failed");
+        }
+    });
+}
+
+pub(crate) fn caps() -> &'static TerminalCaps {
+    &CAPS
+}
+
+impl TerminalCaps {
+    /// tmux, GNU screen and Zellij pass no graphics through, so images there
+    /// would paint escape bytes. Herdr draws kitty images placed with unicode
+    /// placeholders, which is what ratatui-image sends, and leaves the cells
+    /// blank on an outer terminal without graphics.
+    fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        let mux = TerminalMux::from_env(&get);
+        let (image_protocol, clipboard) = match mux {
+            TerminalMux::Zellij | TerminalMux::Tmux | TerminalMux::Screen => {
+                (None, ClipboardRoute::NativeElseOsc52)
+            }
+            TerminalMux::Herdr => (Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52),
+            TerminalMux::None => (outer_image_protocol(&get), ClipboardRoute::NativeElseOsc52),
+        };
+        Self {
+            mux,
+            image_protocol,
+            clipboard,
+        }
+    }
+}
+
+/// An allowlist rather than trusting what the terminal advertises: one that
+/// claims graphics it does not have paints escape bytes all over the UI. When
+/// the guess is wrong anyway, `ui.inline_images = false` is the way out. An
+/// unrecognized `TERM_PROGRAM` (some shell configs set it) falls through to
+/// `TERM`, which kitty sets itself and forwards over ssh.
+fn outer_image_protocol(get: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
+    match get("TERM_PROGRAM").as_deref() {
+        Some("ghostty" | "kitty") => return Some(ProtocolType::Kitty),
+        Some("iTerm.app" | "WezTerm") => return Some(ProtocolType::Iterm2),
+        _ => {}
+    }
+    match get("TERM").as_deref() {
+        Some("xterm-kitty" | "xterm-ghostty") => Some(ProtocolType::Kitty),
+        _ => None,
     }
 }
 
 impl TerminalMux {
-    fn detect() -> Self {
-        if std::env::var_os("ZELLIJ").is_some() {
+    /// Herdr scrubs ZELLIJ, TMUX and STY from its panes, so any of them seen
+    /// here belongs to a multiplexer started inside herdr, the one we talk to.
+    fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        if get("ZELLIJ").is_some() {
             Self::Zellij
-        } else if std::env::var_os("TMUX").is_some() {
+        } else if get("TMUX").is_some() {
             Self::Tmux
-        } else if std::env::var_os("STY").is_some() {
+        } else if get("STY").is_some() {
             Self::Screen
+        } else if get("TERM_PROGRAM").as_deref() == Some(HERDR_TERM_PROGRAM) {
+            Self::Herdr
         } else {
             Self::None
         }
@@ -254,7 +512,7 @@ impl TerminalMux {
     // Zellij intercepts OSC52 natively, so we just emit the raw sequence.
     fn wrap_for_mux(&self, sequence: String) -> String {
         match self {
-            Self::Zellij | Self::None => sequence,
+            Self::Zellij | Self::Herdr | Self::None => sequence,
             Self::Tmux => {
                 let escaped = sequence.replace('\u{1b}', "\u{1b}\u{1b}");
                 format!("\u{1b}Ptmux;{escaped}\u{1b}\\")
@@ -268,13 +526,21 @@ impl TerminalMux {
 }
 
 impl TerminalGuard {
-    pub(crate) fn init() -> Result<(Self, ratatui::DefaultTerminal)> {
+    pub(crate) fn init(max_log_bytes: u64) -> Result<(Self, ratatui::DefaultTerminal)> {
         let terminal = ratatui::init();
+        // Runs before the restore hook ratatui::init just chained, so its
+        // errors and the panic message reach the screen.
+        let restore_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            stderr::unmute();
+            restore_hook(info);
+        }));
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
         stdout().execute(EnableBracketedPaste)?;
         stdout().execute(EnableMouseCapture)?;
         enable_focus_change();
         push_keyboard_enhancement();
+        stderr::mute(max_log_bytes);
         Ok((Self, terminal))
     }
 }
@@ -283,6 +549,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let started = Instant::now();
         pop_terminal_modes();
+        stderr::unmute();
         ratatui::restore();
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -291,32 +558,75 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// A job control shell gives each job its own process group. Left in the
+/// session leader's group, like when a terminal runs maki as its command,
+/// nobody is there to resume us, so the kernel just drops the stop.
+#[cfg(unix)]
+pub(crate) fn can_suspend() -> bool {
+    use rustix::process::{getpgrp, getsid};
+    getsid(None).is_ok_and(|session| session != getpgrp())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn can_suspend() -> bool {
+    true
+}
+
 pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal) {
     teardown();
     #[cfg(unix)]
-    unsafe {
-        libc::raise(libc::SIGTSTP);
+    {
+        use rustix::process::{Signal, getpid, kill_process};
+        let _ = kill_process(getpid(), Signal::TSTP);
     }
     resume(terminal);
 }
 
-fn teardown() {
+pub(crate) fn teardown() {
     pop_terminal_modes();
     terminal::disable_raw_mode().ok();
     stdout().execute(LeaveAlternateScreen).ok();
     stdout().flush().ok();
 }
 
+/// Set once a shape was sent. xterm takes the reset for a blinking block, so
+/// a terminal nobody changed the shape of must not be sent one on exit.
+static CURSOR_STYLED: AtomicBool = AtomicBool::new(false);
+
+/// Called where a shape is queued, not where one is picked, since a hidden
+/// cursor is sent none.
+pub(crate) fn mark_cursor_styled() {
+    CURSOR_STYLED.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn cursor_style(style: CursorStyle) -> SetCursorStyle {
+    match (style.shape, style.blink) {
+        (CursorShape::Default, _) => SetCursorStyle::DefaultUserShape,
+        (CursorShape::Block, false) => SetCursorStyle::SteadyBlock,
+        (CursorShape::Block, true) => SetCursorStyle::BlinkingBlock,
+        (CursorShape::Bar, false) => SetCursorStyle::SteadyBar,
+        (CursorShape::Bar, true) => SetCursorStyle::BlinkingBar,
+        (CursorShape::Underline, false) => SetCursorStyle::SteadyUnderScore,
+        (CursorShape::Underline, true) => SetCursorStyle::BlinkingUnderScore,
+    }
+}
+
 fn pop_terminal_modes() {
     write_mux_sequence(POP_WINDOW_TITLE_SEQUENCE);
-    stdout().execute(crossterm::cursor::Show).ok();
+    // An error or panic mid-frame leaves the synchronized update open, and the
+    // terminal would hold its output until its own timeout.
+    stdout().execute(EndSynchronizedUpdate).ok();
+    if CURSOR_STYLED.load(Ordering::Relaxed) {
+        stdout().execute(SetCursorStyle::DefaultUserShape).ok();
+    }
+    stdout().execute(Show).ok();
     stdout().execute(PopKeyboardEnhancementFlags).ok();
     disable_focus_change();
     stdout().execute(DisableMouseCapture).ok();
     stdout().execute(DisableBracketedPaste).ok();
 }
 
-fn resume(terminal: &mut ratatui::DefaultTerminal) {
+pub(crate) fn resume(terminal: &mut ratatui::DefaultTerminal) {
     crate::terminal_image::invalidate();
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     stdout().execute(EnterAlternateScreen).ok();
@@ -343,6 +653,89 @@ fn disable_focus_change() {
 
 #[cfg(windows)]
 fn disable_focus_change() {}
+
+/// Once a memory pressure event wakes it up, macOS libmalloc prints
+/// "MallocStackLogging: can't turn off malloc stack logging" inside every
+/// fork(), while the child's fd 2 is still our terminal, so the line lands
+/// right on top of the TUI. Our spawns fork because they need setsid, which
+/// only the fork path gives on stable Rust. So for the TUI's whole life fd 2
+/// writes to a file in the logs dir, where a fatal error still leaves a trace.
+/// It gets the terminal back on exit and panic, and the editor is handed
+/// the terminal directly, so the agent's forks stay out of it too. A redirected
+/// stderr was asked for and is left alone.
+///
+/// Built on every unix so Linux CI checks it, but muting only on macOS, the
+/// one place with noise to hide.
+#[cfg(unix)]
+mod stderr {
+    use std::fs::File;
+    use std::io::{IsTerminal, stderr};
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::process::Stdio;
+    use std::sync::OnceLock;
+
+    use maki_storage::log::open_stderr_log;
+    use maki_storage::paths::logs_dir;
+    use rustix::stdio::dup2_stderr;
+
+    struct Fds {
+        terminal: OwnedFd,
+        log: File,
+    }
+
+    static FDS: OnceLock<Option<Fds>> = OnceLock::new();
+
+    fn open(max_log_bytes: u64) -> Option<Fds> {
+        if !cfg!(target_os = "macos") || !stderr().is_terminal() {
+            return None;
+        }
+        let dir = logs_dir().ok()?;
+        let log = open_stderr_log(&dir, max_log_bytes)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "cannot open stderr.log, fork noise can reach the TUI"
+                );
+            })
+            .ok()?;
+        let terminal = stderr().as_fd().try_clone_to_owned().ok()?;
+        Some(Fds { terminal, log })
+    }
+
+    pub(super) fn mute(max_log_bytes: u64) {
+        if let Some(fds) = FDS.get_or_init(|| open(max_log_bytes)) {
+            let _ = dup2_stderr(&fds.log);
+        }
+    }
+
+    pub(super) fn unmute() {
+        if let Some(Some(fds)) = FDS.get() {
+            let _ = dup2_stderr(&fds.terminal);
+        }
+    }
+
+    pub(super) fn terminal() -> Stdio {
+        match FDS.get() {
+            Some(Some(fds)) => fds
+                .terminal
+                .try_clone()
+                .map_or_else(|_| Stdio::inherit(), Stdio::from),
+            _ => Stdio::inherit(),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod stderr {
+    use std::process::Stdio;
+
+    pub(super) fn mute(_max_log_bytes: u64) {}
+    pub(super) fn unmute() {}
+    pub(super) fn terminal() -> Stdio {
+        Stdio::inherit()
+    }
+}
 
 fn push_keyboard_enhancement() {
     if let Err(e) = stdout().execute(PushKeyboardEnhancementFlags(
@@ -373,8 +766,8 @@ pub(crate) fn open_in_editor(
     path: &Path,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> Result<i32, String> {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
+    let editor = env::var("VISUAL")
+        .or_else(|_| env::var("EDITOR"))
         .map_err(|_| "Set $VISUAL or $EDITOR to open files".to_string())?;
 
     let args = split(&editor).map_err(|e| format!("Failed to parse $VISUAL or $EDITOR: {e}"))?;
@@ -390,7 +783,7 @@ pub(crate) fn open_in_editor(
         .arg(path)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
+        .stderr(stderr::terminal())
         .status();
 
     resume(terminal);
@@ -408,7 +801,7 @@ pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
     CopyToClipboard::to_clipboard_from(text)
         .write_ansi(&mut sequence)
         .map_err(|e| e.to_string())?;
-    let sequence = TerminalMux::detect().wrap_for_mux(sequence);
+    let sequence = caps().mux.wrap_for_mux(sequence);
     let mut stdout = stdout().lock();
     stdout
         .write_all(sequence.as_bytes())
@@ -469,28 +862,90 @@ mod tests {
     // at the start and in the middle of the payload.
     const OSC52_WITH_ST: &str = "\u{1b}]52;c;SGVsbG8=\u{1b}\\";
 
-    #[test]
-    fn configured_notification_method_resolves_once() {
+    #[tokio::test]
+    async fn configured_notification_method_resolves_once() {
         assert_eq!(
-            resolve_notifier(NotificationMethod::Osc9, || panic!("auto detection ran")),
+            resolve_notifier(NotificationMethod::Osc9, async || panic!(
+                "auto detection ran"
+            ))
+            .await,
             Some(ResolvedNotifier::Osc9)
         );
         assert_eq!(
-            resolve_notifier(NotificationMethod::Bell, || panic!("auto detection ran")),
+            resolve_notifier(NotificationMethod::Bell, async || panic!(
+                "auto detection ran"
+            ))
+            .await,
             Some(ResolvedNotifier::Bell)
         );
         assert_eq!(
-            resolve_notifier(NotificationMethod::Off, || panic!("auto detection ran")),
+            resolve_notifier(NotificationMethod::Notify, async || panic!(
+                "auto detection ran"
+            ))
+            .await,
+            Some(ResolvedNotifier::Notify),
+        );
+        assert_eq!(
+            resolve_notifier(NotificationMethod::Off, async || panic!(
+                "auto detection ran"
+            ))
+            .await,
             None
         );
         assert_eq!(
-            resolve_notifier(NotificationMethod::Auto, || true),
+            resolve_notifier(NotificationMethod::Auto, async || true).await,
             Some(ResolvedNotifier::Osc9)
         );
         assert_eq!(
-            resolve_notifier(NotificationMethod::Auto, || false),
+            resolve_notifier(NotificationMethod::Auto, async || false).await,
             Some(ResolvedNotifier::Bell)
         );
+    }
+
+    fn env_lookup<'a>(env: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key: &str| {
+            env.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).into())
+        }
+    }
+
+    #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM)], TerminalMux::Herdr ; "herdr_pane")]
+    #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TMUX", "/tmp/tmux")], TerminalMux::Tmux ; "tmux_inside_herdr")]
+    #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("STY", "1.pts")], TerminalMux::Screen ; "screen_inside_herdr")]
+    #[test_case(&[("HERDR_ENV", "1")], TerminalMux::None ; "herdr_env_alone_is_not_a_pane")]
+    #[test_case(&[], TerminalMux::None ; "plain_terminal")]
+    fn mux_from_env(env: &[(&str, &str)], expected: TerminalMux) {
+        assert_eq!(TerminalMux::from_env(env_lookup(env)), expected);
+    }
+
+    #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TERM", "xterm-256color")], Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52 ; "herdr_draws_kitty_and_forwards_osc52")]
+    #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "tmux_inside_herdr_passes_no_graphics")]
+    #[test_case(&[("TERM_PROGRAM", "kitty"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "multiplexer_hides_outer_graphics")]
+    #[test_case(&[("TERM_PROGRAM", "kitty"), ("ZELLIJ", "0")], None, ClipboardRoute::NativeElseOsc52 ; "zellij_passes_no_graphics")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "known_terminal")]
+    #[test_case(&[("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "known_term")]
+    #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "unsupported_program_falls_back_to_term")]
+    #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-256color")], None, ClipboardRoute::NativeElseOsc52 ; "unsupported_program_and_term")]
+    #[test_case(&[], None, ClipboardRoute::NativeElseOsc52 ; "missing_env")]
+    fn caps_from_env(
+        env: &[(&str, &str)],
+        image_protocol: Option<ProtocolType>,
+        clipboard: ClipboardRoute,
+    ) {
+        let caps = TerminalCaps::from_env(env_lookup(env));
+        assert_eq!(caps.image_protocol, image_protocol);
+        assert_eq!(caps.clipboard, clipboard);
+    }
+
+    #[test]
+    fn auto_rings_inside_herdr_since_it_drops_osc9() {
+        let herdr = TerminalEnvironment {
+            term_program: Some(HERDR_TERM_PROGRAM),
+            wezterm: true,
+            ..TerminalEnvironment::default()
+        };
+        assert!(!auto_supports_osc9(&herdr, None));
     }
 
     #[test]
@@ -562,6 +1017,56 @@ mod tests {
         assert!(!auto_supports_osc9(&terminal, None));
     }
 
+    #[test_case(None, ProgramState::Working, "", None, "state=working:app=maki" ; "empty_title_omitted")]
+    #[test_case(None, ProgramState::Blocked(BlockedKind::Question), "fix\nbug", Some("Ask"), "state=blocked:kind=question:app=maki:title=Zml4IGJ1Zw==:msg=QXNr" ; "blocked_kind_title_and_msg")]
+    #[test_case(Some("3"), ProgramState::Done, "\u{7}\t", None, "state=done:id=3:app=maki" ; "id_and_control_only_title")]
+    fn program_status_body_cases(
+        id: Option<&str>,
+        state: ProgramState,
+        title: &str,
+        msg: Option<&str>,
+        expected: &str,
+    ) {
+        assert_eq!(program_status_body(id, state, title, msg), expected);
+    }
+
+    #[test_case(None, "state=clear" ; "root_clears_everything")]
+    #[test_case(Some("3"), "state=clear:id=3" ; "pane_clears_only_its_record")]
+    fn program_status_clear_body_cases(id: Option<&str>, expected: &str) {
+        assert_eq!(program_status_clear_body(id), expected);
+    }
+
+    #[test_case(TerminalMux::Tmux, Some("%3"), Some("3") ; "tmux_pane_without_percent")]
+    #[test_case(TerminalMux::Screen, Some("2"), Some("2") ; "screen_window")]
+    #[test_case(TerminalMux::None, Some("%3"), None ; "no_mux_uses_root")]
+    #[test_case(TerminalMux::Zellij, Some("%3"), None ; "zellij_uses_root")]
+    #[test_case(TerminalMux::Tmux, Some("%a b"), None ; "invalid_id_uses_root")]
+    #[test_case(TerminalMux::Tmux, None, None ; "missing_var_uses_root")]
+    fn program_status_id_cases(mux: TerminalMux, value: Option<&str>, expected: Option<&str>) {
+        let id = program_status_id(mux, |_| value.map(str::to_owned));
+        assert_eq!(id.as_deref(), expected);
+    }
+
+    #[test]
+    fn program_status_title_caps_decoded_bytes_on_char_boundary() {
+        let long = format!("a{}", "あ".repeat(PROGRAM_STATUS_TITLE_MAX_BYTES));
+        let kept = format!("a{}", "あ".repeat((PROGRAM_STATUS_TITLE_MAX_BYTES - 1) / 3));
+        let body = program_status_body(None, ProgramState::Idle, &long, None);
+        assert!(body.ends_with(&format!(":title={}", STANDARD.encode(&kept))));
+    }
+
+    #[test]
+    fn program_status_roundtrips_mux_passthrough() {
+        let plain = program_status_osc(&program_status_body(
+            Some("3"),
+            ProgramState::Error,
+            "x",
+            None,
+        ));
+        let tmux = TerminalMux::Tmux.wrap_for_mux(plain.clone());
+        assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), plain);
+    }
+
     #[test]
     fn notification_sequences_encode_message_and_keep_bell_raw() {
         const MESSAGE: &str = "Task complete";
@@ -626,12 +1131,10 @@ mod tests {
         assert_eq!(parse_dcs_passthrough(&screen, "\u{1b}P"), OSC9_SEQUENCE);
     }
 
-    #[test]
-    fn none_is_identity() {
-        assert_eq!(
-            TerminalMux::None.wrap_for_mux(OSC52_WITH_ST.to_string()),
-            OSC52_WITH_ST
-        );
+    #[test_case(TerminalMux::None ; "none")]
+    #[test_case(TerminalMux::Herdr ; "herdr_reads_sequences_raw")]
+    fn raw_sequence_is_identity(mux: TerminalMux) {
+        assert_eq!(mux.wrap_for_mux(OSC52_WITH_ST.to_string()), OSC52_WITH_ST);
     }
 
     #[test]
