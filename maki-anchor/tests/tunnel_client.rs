@@ -18,13 +18,7 @@ use maki_remote::{RemoteRequest, tunnel::TunnelClient};
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn anchor_bin() -> std::path::PathBuf {
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("maki-anchor")
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_maki-anchor"))
 }
 
 struct AnchorProcess {
