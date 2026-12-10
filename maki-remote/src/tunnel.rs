@@ -444,7 +444,7 @@ fn normalize_ws_url(anchor_url: &str) -> String {
 fn set_read_timeout(stream: &MaybeTlsStream<TcpStream>) {
     let tcp = match stream {
         MaybeTlsStream::Plain(s) => s,
-        MaybeTlsStream::NativeTls(s) => s.get_ref(),
+        MaybeTlsStream::Rustls(s) => &s.sock,
         _ => return,
     };
     let _ = tcp.set_nodelay(true);

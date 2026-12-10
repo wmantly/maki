@@ -74,11 +74,11 @@ jobs:
             -e CARGO_TERM_COLOR=always \
             -e CARGO_INCREMENTAL=0 \
             "alpine:${ALPINE_VERSION}" sh -c '
-              apk add --no-cache gcc g++ musl-dev make linux-headers curl git ca-certificates pkgconf python3-dev
+              apk add --no-cache gcc g++ musl-dev make linux-headers curl git ca-certificates pkgconf python3-dev openssl-dev openssl-libs-static
               git config --global --add safe.directory /workspace
               curl --proto "=https" --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --target ${{ matrix.target }}
               source "$HOME/.cargo/env"
-              cargo build --release --target ${{ matrix.target }} --package maki --package maki-anchor
+              OPENSSL_STATIC=1 cargo build --release --target ${{ matrix.target }} --package maki --package maki-anchor
             '
           sudo chown -R $(id -u):$(id -g) target/
 
@@ -225,9 +225,9 @@ jobs:
           STD: ${{ matrix.std }}
         run: |
           if [ "$STD" = build-std ]; then
-            cargo build --profile release-lto --locked --target "$TARGET" -Z build-std=std,panic_abort
+            cargo build --profile release-lto --locked --target "$TARGET" -Z build-std=std,panic_abort --package maki
           else
-            cargo build --profile release-lto --locked --target "$TARGET"
+            cargo build --profile release-lto --locked --target "$TARGET" --package maki
           fi
 
       - name: Package
@@ -270,7 +270,7 @@ jobs:
           key: ${{ matrix.target }}-${{ github.ref_name }}
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }} --package maki --package maki-anchor
+        run: cargo build --release --target ${{ matrix.target }} --package maki
 
       - name: Azure login (Windows Trusted Signing via az)
         if: runner.os == 'Windows'
@@ -317,7 +317,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           tag="$RELEASE_TAG"
-          for bin in maki maki-anchor; do
+          for bin in maki; do
             src="target/${{ matrix.target }}/release/$bin"
             dest="${bin}-${tag}-${{ matrix.target }}"
             cp "$src" "$dest"
@@ -330,7 +330,7 @@ jobs:
         shell: bash
         run: |
           tag="$RELEASE_TAG"
-          for bin in maki maki-anchor; do
+          for bin in maki; do
             src="target/${{ matrix.target }}/release/${bin}.exe"
             dest="${bin}-${tag}-${{ matrix.target }}-signed.exe"
             cp "$src" "$dest"

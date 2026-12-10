@@ -78,7 +78,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.7.4-anchor-1"
+version = "0.7.4-anchor-2"
 edition = "2024"
 authors = ["Tony Solomonik <tony.solomonik@gmail.com>"]
 license = "MIT"
@@ -162,7 +162,7 @@ strum = { version = "0.28", features = ["derive"] }
 htmd = "0.7"
 tempfile = "3"
 tiny_http = { version = "0.12" }
-tungstenite = { version = "0.28", default-features = false, features = ["handshake", "url", "native-tls"] }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake", "url", "rustls-tls-native-roots"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 globset = "0.4"
