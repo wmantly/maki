@@ -19,13 +19,7 @@ fn free_port() -> u16 {
 /// Anchor binary under test; overridden by the harness when the bin is not
 /// built yet.
 fn anchor_bin() -> std::path::PathBuf {
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("maki-anchor")
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_maki-anchor"))
 }
 
 struct AnchorProcess {

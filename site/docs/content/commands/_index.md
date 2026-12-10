@@ -30,7 +30,7 @@ Type `/` in the input box to open the command palette.
 | `/workflow` | Toggle workflow mode (task callable inside code_execution) |
 | `/remote-control` | Remote control: report, `stop`/`down`, `link [new\|rm]`, `always`, `qr` |
 | `/rc` | Alias of /remote-control |
-| `/exit` | Exit the application |
+| `/exit` | Exit maki |
 | `/reload` | Reload plugins and config (! stops background tasks) |
 | `/trust` | Trust this folder: load its project config and save project answers |
 | `/packupdate` | Update packages (++lockfile, ! skips review) |
@@ -127,7 +127,7 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 - Needs `agent`, `session_write`: `/compact`, custom commands, MCP prompts.
 - Needs `session_write`: `/new`, `/fork`.
 - Needs `session_write`, `session_settings`: `/rename`, `/sessions`.
-- Needs `session_settings`: `/model`, `/cd`, `/fast`, `/workflow`, `/thinking`.
+- Needs `session_settings`: `/model`, `/cd`, `/fast`, `/workflow`, `/remote-control`, `/rc`, `/thinking`.
 - Needs what its owner holds: every other plugin command, as described below.
 - Only when you type it: `/yolo`, `/trust`, `/packupdate`, `/packdel`. These change permissions, folder trust, or installed packages.
 
