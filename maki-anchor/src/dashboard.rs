@@ -1076,8 +1076,7 @@ mod tests {
     fn test_store() -> Store {
         // Leak the tempdir so the sqlite file lives for the test.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        std::mem::forget(dir);
+        let path = dir.keep().join("db.sqlite");
         Arc::into_inner(Store::open(&path).unwrap()).expect("no other refs")
     }
 

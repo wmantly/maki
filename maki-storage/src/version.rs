@@ -82,9 +82,9 @@ struct Version {
 
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering::*;
+        use std::cmp::Ordering::{Equal, Greater, Less};
         match self.core.cmp(&other.core) {
-            std::cmp::Ordering::Equal => {}
+            Equal => {}
             ord => return ord,
         }
         match (self.pre.is_empty(), other.pre.is_empty()) {
@@ -112,7 +112,7 @@ enum PreId {
 // numbers / as strings; a shorter prefix of an equal run is lesser.
 impl Ord for PreId {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering::*;
+        use std::cmp::Ordering::{Greater, Less};
         match (self, other) {
             (PreId::Num(a), PreId::Num(b)) => a.cmp(b),
             (PreId::Text(a), PreId::Text(b)) => a.cmp(b),

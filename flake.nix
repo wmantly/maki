@@ -79,6 +79,7 @@
             ];
             buildInputs = with pkgs; [
               stdenv.cc.cc.lib
+              openssl
             ];
             cargoVendorDir = craneLib.vendorCargoDeps {
               inherit src;

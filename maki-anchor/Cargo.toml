@@ -36,7 +36,7 @@ web-push = { version = "0.11", default-features = false }
 # For VAPID key generation only (ES256KeyPair::generate/to_bytes) — matches
 # web-push's own dependency exactly (version, default-features, features),
 # so cargo resolves one shared copy rather than two.
-jwt-simple = { version = "0.12.11", default-features = false, features = ["pure-rust"] }
+jwt-simple = { version = "0.15.3", default-features = false, features = ["pure-rust"] }
 
 [dev-dependencies]
 test-case = { workspace = true }
